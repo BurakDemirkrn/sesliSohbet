@@ -7,9 +7,13 @@ const {
   session,
   shell,
 } = require('electron')
+const { autoUpdater } = require('electron-updater')
 const path = require('path')
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
+
+autoUpdater.autoDownload = true
+autoUpdater.autoInstallOnAppQuit = true
 
 const ALLOWED_PERMISSIONS = new Set(['media', 'audioCapture', 'display-capture'])
 const DEFAULT_MUTE_ACCELERATOR = 'CommandOrControl+Shift+M'
@@ -24,23 +28,81 @@ const PTT_KEY_NAMES = [
   'Backquote',
 ]
 
-let uIOhook = null
-let UiohookKey = null
-let pttAvailable = false
+let uiohookMod = null
+let pttKeyMap = null
+let hookListenersAttached = false
+let hookRunning = false
+let pttEnabled = false
+let pttKeyName = 'V'
+let pttKeyPressed = false
 
-try {
-  const uiohookModule = require('uiohook-napi')
-  if (uiohookModule && uiohookModule.uIOhook && uiohookModule.UiohookKey) {
-    uIOhook = uiohookModule.uIOhook
-    UiohookKey = uiohookModule.UiohookKey
-    pttAvailable = true
+let mainWindow = null
+let registeredMuteAccelerator = null
+let pendingScreenShare = null
+let updateCheckTimer = null
+
+function sendToRenderer(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload)
   }
-} catch {
-  pttAvailable = false
 }
 
-const PTT_KEY_MAP = UiohookKey
-  ? {
+function sendUpdateStatus(payload) {
+  sendToRenderer('update:status', payload)
+}
+
+function setupAutoUpdater() {
+  autoUpdater.on('checking-for-update', () => {
+    sendUpdateStatus({ status: 'checking' })
+  })
+
+  autoUpdater.on('update-available', (info) => {
+    sendUpdateStatus({
+      status: 'available',
+      version: info && info.version ? info.version : undefined,
+    })
+  })
+
+  autoUpdater.on('download-progress', (progress) => {
+    const percent =
+      progress && typeof progress.percent === 'number'
+        ? Math.round(progress.percent)
+        : 0
+    sendUpdateStatus({ status: 'downloading', percent })
+  })
+
+  autoUpdater.on('update-downloaded', (info) => {
+    sendUpdateStatus({
+      status: 'downloaded',
+      version: info && info.version ? info.version : undefined,
+    })
+  })
+
+  autoUpdater.on('update-not-available', () => {
+    sendUpdateStatus({ status: 'not-available' })
+  })
+
+  autoUpdater.on('error', (err) => {
+    console.error('[autoUpdater]', err)
+    sendUpdateStatus({
+      status: 'error',
+      message: (err && err.message) || 'Güncelleme hatası',
+    })
+  })
+}
+
+function ensureUiohookLoaded() {
+  if (uiohookMod) return uiohookMod
+
+  try {
+    const mod = require('uiohook-napi')
+    if (!mod || !mod.uIOhook || !mod.UiohookKey) {
+      return null
+    }
+
+    uiohookMod = mod
+    const { UiohookKey } = mod
+    pttKeyMap = {
       V: UiohookKey.V,
       C: UiohookKey.C,
       T: UiohookKey.T,
@@ -50,42 +112,59 @@ const PTT_KEY_MAP = UiohookKey
       F9: UiohookKey.F9,
       Backquote: UiohookKey.Backquote,
     }
-  : {}
 
-let mainWindow = null
-let hookStarted = false
-let pttEnabled = false
-let pttTargetKeycode = null
-let isPressed = false
-let registeredMuteAccelerator = null
-let pendingScreenShare = null
+    if (!hookListenersAttached) {
+      mod.uIOhook.on('keydown', (event) => {
+        if (!pttEnabled || !hookRunning || !pttKeyMap) return
+        const targetKeycode = pttKeyMap[pttKeyName]
+        if (
+          targetKeycode !== undefined &&
+          event.keycode === targetKeycode &&
+          !pttKeyPressed
+        ) {
+          pttKeyPressed = true
+          sendToRenderer('ptt:state', true)
+        }
+      })
 
-function sendToRenderer(channel, payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload)
+      mod.uIOhook.on('keyup', (event) => {
+        if (!pttEnabled || !hookRunning || !pttKeyMap) return
+        const targetKeycode = pttKeyMap[pttKeyName]
+        if (
+          targetKeycode !== undefined &&
+          event.keycode === targetKeycode &&
+          pttKeyPressed
+        ) {
+          pttKeyPressed = false
+          sendToRenderer('ptt:state', false)
+        }
+      })
+
+      hookListenersAttached = true
+    }
+
+    return uiohookMod
+  } catch (err) {
+    console.error('[ptt] uiohook-napi yüklenemedi:', err)
+    return null
   }
 }
 
-function releasePttIfPressed() {
-  if (isPressed) {
-    isPressed = false
+function stopPttHook() {
+  pttEnabled = false
+
+  if (pttKeyPressed) {
+    pttKeyPressed = false
     sendToRenderer('ptt:state', false)
   }
-}
 
-function handleHookKeyDown(event) {
-  if (!pttEnabled || pttTargetKeycode === null) return
-  if (event.keycode === pttTargetKeycode && !isPressed) {
-    isPressed = true
-    sendToRenderer('ptt:state', true)
-  }
-}
-
-function handleHookKeyUp(event) {
-  if (!pttEnabled || pttTargetKeycode === null) return
-  if (event.keycode === pttTargetKeycode && isPressed) {
-    isPressed = false
-    sendToRenderer('ptt:state', false)
+  if (hookRunning && uiohookMod) {
+    try {
+      uiohookMod.uIOhook.stop()
+    } catch {
+      // Hook kapatma hatalarını yoksay
+    }
+    hookRunning = false
   }
 }
 
@@ -100,43 +179,82 @@ function unregisterMuteShortcut() {
 }
 
 function setupIpcHandlers() {
-  ipcMain.handle('ptt:status', () => ({
-    available: pttAvailable,
-    keys: PTT_KEY_NAMES,
-  }))
+  ipcMain.handle('update:getVersion', () => app.getVersion())
+
+  ipcMain.handle('update:check', async () => {
+    if (!app.isPackaged) {
+      return { status: 'dev' }
+    }
+    try {
+      await autoUpdater.checkForUpdates()
+      return { status: 'checking' }
+    } catch (err) {
+      console.error('[autoUpdater]', err)
+      return {
+        status: 'error',
+        message: (err && err.message) || 'Güncelleme hatası',
+      }
+    }
+  })
+
+  ipcMain.on('update:install', () => {
+    try {
+      autoUpdater.quitAndInstall(false, true)
+    } catch (err) {
+      console.error('[autoUpdater]', err)
+    }
+  })
+
+  ipcMain.handle('ptt:status', () => {
+    let available = false
+    try {
+      require.resolve('uiohook-napi')
+      available = true
+    } catch {
+      available = false
+    }
+    return {
+      available,
+      keys: PTT_KEY_NAMES,
+    }
+  })
 
   ipcMain.on('ptt:configure', (_event, config) => {
     const enabled = Boolean(config && config.enabled)
-    const key = config && typeof config.key === 'string' ? config.key : 'V'
-    const keycode = Object.prototype.hasOwnProperty.call(PTT_KEY_MAP, key)
-      ? PTT_KEY_MAP[key]
-      : null
+    const key =
+      config &&
+      typeof config.key === 'string' &&
+      PTT_KEY_NAMES.includes(config.key)
+        ? config.key
+        : 'V'
 
-    if (!pttAvailable || !uIOhook || !enabled || keycode === null) {
-      releasePttIfPressed()
-      pttEnabled = false
-      pttTargetKeycode = null
+    if (!enabled) {
+      stopPttHook()
       return
     }
 
-    if (pttTargetKeycode !== keycode) {
-      releasePttIfPressed()
+    if (pttKeyName !== key && pttKeyPressed) {
+      pttKeyPressed = false
+      sendToRenderer('ptt:state', false)
     }
 
-    pttTargetKeycode = keycode
+    pttKeyName = key
     pttEnabled = true
 
-    if (!hookStarted) {
+    const mod = ensureUiohookLoaded()
+    if (!mod) {
+      pttEnabled = false
+      return
+    }
+
+    if (!hookRunning) {
       try {
-        uIOhook.on('keydown', handleHookKeyDown)
-        uIOhook.on('keyup', handleHookKeyUp)
-        uIOhook.start()
-        hookStarted = true
-      } catch {
-        pttAvailable = false
+        mod.uIOhook.start()
+        hookRunning = true
+      } catch (err) {
+        console.error('[ptt] uIOhook başlatılamadı:', err)
         pttEnabled = false
-        pttTargetKeycode = null
-        isPressed = false
+        hookRunning = false
       }
     }
   })
@@ -226,6 +344,10 @@ function setupDisplayMediaHandler() {
 }
 
 function createWindow() {
+  const windowIconPath = app.isPackaged
+    ? path.join(__dirname, '../dist/icon.png')
+    : path.join(__dirname, '../public/icon.png')
+
   mainWindow = new BrowserWindow({
     width: 1080,
     height: 700,
@@ -233,7 +355,8 @@ function createWindow() {
     minHeight: 540,
     backgroundColor: '#0f1117',
     autoHideMenuBar: true,
-    title: 'Ekip Ses',
+    title: 'Sesli Sohbet',
+    icon: windowIconPath,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -253,13 +376,24 @@ function createWindow() {
     return { action: 'deny' }
   })
 
+  mainWindow.webContents.once('did-finish-load', () => {
+    if (!app.isPackaged) return
+    updateCheckTimer = setTimeout(() => {
+      updateCheckTimer = null
+      autoUpdater.checkForUpdates().catch(() => {})
+    }, 3000)
+  })
+
   mainWindow.on('closed', () => {
-    mainWindow = null
-    pttEnabled = false
-    pttTargetKeycode = null
-    isPressed = false
+    if (updateCheckTimer !== null) {
+      clearTimeout(updateCheckTimer)
+      updateCheckTimer = null
+    }
+    stopPttHook()
+    globalShortcut.unregisterAll()
+    registeredMuteAccelerator = null
     pendingScreenShare = null
-    unregisterMuteShortcut()
+    mainWindow = null
   })
 
   if (!app.isPackaged) {
@@ -276,6 +410,7 @@ app.whenReady().then(() => {
     },
   )
 
+  setupAutoUpdater()
   setupDisplayMediaHandler()
   setupIpcHandlers()
   createWindow()
@@ -288,18 +423,14 @@ app.whenReady().then(() => {
 })
 
 app.on('will-quit', () => {
+  if (updateCheckTimer !== null) {
+    clearTimeout(updateCheckTimer)
+    updateCheckTimer = null
+  }
+  stopPttHook()
   globalShortcut.unregisterAll()
   registeredMuteAccelerator = null
   pendingScreenShare = null
-
-  if (hookStarted && uIOhook) {
-    try {
-      uIOhook.stop()
-    } catch {
-      // Çıkış sırasında oluşabilecek hook kapatma hatalarını yoksay
-    }
-    hookStarted = false
-  }
 })
 
 app.on('window-all-closed', () => {

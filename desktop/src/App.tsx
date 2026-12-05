@@ -30,7 +30,7 @@ import CustomAudioRenderer from './components/CustomAudioRenderer'
 import ScreenPickerModal from './components/ScreenPickerModal'
 import type { ScreenShareSelection } from './components/ScreenPickerModal'
 import ScreenStage from './components/ScreenStage'
-import type { PttKey, PttStatus } from './types/electron'
+import type { PttKey, PttStatus, UpdateStatus } from './types/electron'
 import { MicGainProcessor } from './utils/micGainProcessor'
 import {
   playDeafenOff,
@@ -1979,36 +1979,72 @@ export default function App() {
     available: false,
     keys: DEFAULT_PTT_KEYS,
   })
+  const [appVersion, setAppVersion] = useState<string>('')
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
 
   const wakeTimerRef = useRef<number | null>(null)
   const manualLeaveRef = useRef(false)
 
   useEffect(() => {
     const api = window.electronAPI
-    if (!api?.getPttStatus) return
+    if (!api) return
 
     let active = true
-    void api
-      .getPttStatus()
-      .then((status) => {
-        if (!active || !status) return
-        setPttStatus({
-          available: Boolean(status.available),
-          keys:
-            Array.isArray(status.keys) && status.keys.length > 0
-              ? status.keys
-              : DEFAULT_PTT_KEYS,
+
+    if (api.getPttStatus) {
+      void api
+        .getPttStatus()
+        .then((status) => {
+          if (!active || !status) return
+          setPttStatus({
+            available: Boolean(status.available),
+            keys:
+              Array.isArray(status.keys) && status.keys.length > 0
+                ? status.keys
+                : DEFAULT_PTT_KEYS,
+          })
         })
-      })
-      .catch(() => {
-        if (!active) return
-        setPttStatus({ available: false, keys: DEFAULT_PTT_KEYS })
-      })
+        .catch(() => {
+          if (!active) return
+          setPttStatus({ available: false, keys: DEFAULT_PTT_KEYS })
+        })
+    }
+
+    if (api.getAppVersion) {
+      void api
+        .getAppVersion()
+        .then((version) => {
+          if (active && typeof version === 'string' && version.trim()) {
+            setAppVersion(version.trim())
+          }
+        })
+        .catch(() => {})
+    }
+
+    const unsubscribeUpdate = api.onUpdateStatus
+      ? api.onUpdateStatus((status) => {
+          if (!active || !status) return
+          setUpdateStatus(status)
+        })
+      : undefined
 
     return () => {
       active = false
+      unsubscribeUpdate?.()
     }
   }, [])
+
+  // Giriş ekranında PTT kancası ve global kısayolun kesinlikle kapalı olduğundan emin ol
+  useEffect(() => {
+    if (session) return
+    const api = window.electronAPI
+    if (!api) return
+    api.configurePtt({ enabled: false, key: pttKey })
+    api.setGlobalMuteShortcut({
+      enabled: false,
+      accelerator: GLOBAL_MUTE_ACCELERATOR,
+    })
+  }, [session, pttKey])
 
   useEffect(() => {
     return () => {
@@ -2189,123 +2225,164 @@ export default function App() {
     }
   }
 
-  if (session) {
-    return (
-      <LiveKitRoom
-        className="room-shell"
-        token={session.token}
-        serverUrl={session.url}
-        options={ROOM_OPTIONS}
-        connectOptions={CONNECT_OPTIONS}
-        connect={true}
-        audio={session.initialAudio}
-        video={false}
-        onDisconnected={handleDisconnected}
-        onError={handleRoomError}
-        onMediaDeviceFailure={handleMediaDeviceFailure}
+  const updateBanner =
+    updateStatus?.status === 'downloading' ? (
+      <div
+        className="update-banner update-banner--downloading"
+        role="status"
       >
-        <CustomAudioRenderer
-          isDeafened={isDeafened}
-          participantVolumes={participantVolumes}
-          screenAudioVolume={screenAudioVolume}
-        />
-        <VoiceRoomView
-          roomName={session.room}
-          notice={roomNotice}
-          onClearNotice={handleClearNotice}
-          onLeave={handleLeave}
-          isDeafened={isDeafened}
-          onSetDeafened={setIsDeafened}
-          talkMode={talkMode}
-          onTalkModeChange={handleTalkModeChange}
-          pttKey={pttKey}
-          onPttKeyChange={handlePttKeyChange}
-          soundEnabled={soundEnabled}
-          onSoundEnabledChange={handleSoundEnabledChange}
-          micVolume={micVolume}
-          onMicVolumeChange={handleMicVolumeChange}
-          participantVolumes={participantVolumes}
-          onUserVolumeChange={handleUserVolumeChange}
-          onToggleUserLocalMute={handleToggleUserLocalMute}
-          screenAudioVolume={screenAudioVolume}
-          onScreenAudioVolumeChange={handleScreenAudioVolumeChange}
-          isElectron={isElectron}
-          pttStatus={pttStatus}
-        />
-      </LiveKitRoom>
-    )
-  }
+        <span className="update-spinner" aria-hidden="true" />
+        <span>Yeni sürüm indiriliyor... %{updateStatus.percent}</span>
+      </div>
+    ) : updateStatus?.status === 'downloaded' ? (
+      <div className="update-banner update-banner--downloaded" role="status">
+        <span>
+          {updateStatus.version
+            ? `Yeni sürüm (v${updateStatus.version}) hazır!`
+            : 'Yeni sürüm hazır!'}
+        </span>
+        <button
+          type="button"
+          className="btn-update-install"
+          onClick={() => window.electronAPI?.installUpdate()}
+        >
+          Yeniden Başlat ve Güncelle
+        </button>
+      </div>
+    ) : null
 
   return (
-    <div className="login-page">
-      <div className="login-card">
-        <div className="login-header">
-          <div className="brand-badge" aria-hidden="true">
-            <MicOnIcon />
-          </div>
-          <div>
-            <h1 className="login-title">Ekip Ses</h1>
-            <p className="login-subtitle">Sesli sohbet odasına bağlan</p>
-          </div>
-        </div>
-
-        <form className="login-form" onSubmit={handleConnect}>
-          <div className="form-field">
-            <label htmlFor="username">Kullanıcı Adı</label>
-            <input
-              id="username"
-              type="text"
-              value={username}
-              onChange={(event) => setUsername(event.target.value)}
-              placeholder="Adını gir (2-24 karakter)"
-              autoComplete="username"
-              autoFocus
-              disabled={isLoading}
+    <div className="app-shell">
+      {updateBanner}
+      <div className="app-content">
+        {session ? (
+          <LiveKitRoom
+            className="room-shell"
+            token={session.token}
+            serverUrl={session.url}
+            options={ROOM_OPTIONS}
+            connectOptions={CONNECT_OPTIONS}
+            connect={true}
+            audio={session.initialAudio}
+            video={false}
+            onDisconnected={handleDisconnected}
+            onError={handleRoomError}
+            onMediaDeviceFailure={handleMediaDeviceFailure}
+          >
+            <CustomAudioRenderer
+              isDeafened={isDeafened}
+              participantVolumes={participantVolumes}
+              screenAudioVolume={screenAudioVolume}
             />
-          </div>
-
-          <div className="form-field">
-            <label htmlFor="password">Oda Şifresi</label>
-            <input
-              id="password"
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              placeholder="Ortak oda şifresi"
-              autoComplete="current-password"
-              disabled={isLoading}
+            <VoiceRoomView
+              roomName={session.room}
+              notice={roomNotice}
+              onClearNotice={handleClearNotice}
+              onLeave={handleLeave}
+              isDeafened={isDeafened}
+              onSetDeafened={setIsDeafened}
+              talkMode={talkMode}
+              onTalkModeChange={handleTalkModeChange}
+              pttKey={pttKey}
+              onPttKeyChange={handlePttKeyChange}
+              soundEnabled={soundEnabled}
+              onSoundEnabledChange={handleSoundEnabledChange}
+              micVolume={micVolume}
+              onMicVolumeChange={handleMicVolumeChange}
+              participantVolumes={participantVolumes}
+              onUserVolumeChange={handleUserVolumeChange}
+              onToggleUserLocalMute={handleToggleUserLocalMute}
+              screenAudioVolume={screenAudioVolume}
+              onScreenAudioVolumeChange={handleScreenAudioVolumeChange}
+              isElectron={isElectron}
+              pttStatus={pttStatus}
             />
-          </div>
+          </LiveKitRoom>
+        ) : (
+          <div className="login-page">
+            <div className="login-card">
+              <div className="login-header">
+                <img
+                  src="./icon.png"
+                  alt="Sesli Sohbet"
+                  className="app-logo"
+                />
+                <div>
+                  <h1 className="login-title">Sesli Sohbet</h1>
+                  <p className="login-subtitle">Sesli sohbet odasına bağlan</p>
+                </div>
+              </div>
 
-          <div className="form-field">
-            <label htmlFor="room">Oda Adı</label>
-            <input
-              id="room"
-              type="text"
-              value={room}
-              onChange={(event) => setRoom(event.target.value)}
-              placeholder={DEFAULT_ROOM}
-              disabled={isLoading}
-            />
-          </div>
+              <form className="login-form" onSubmit={handleConnect}>
+                <div className="form-field">
+                  <label htmlFor="username">Kullanıcı Adı</label>
+                  <input
+                    id="username"
+                    type="text"
+                    value={username}
+                    onChange={(event) => setUsername(event.target.value)}
+                    placeholder="Adını gir (2-24 karakter)"
+                    autoComplete="username"
+                    autoFocus
+                    disabled={isLoading}
+                  />
+                </div>
 
-          {isWakingUp && (
-            <div className="form-info" role="status">
-              <span className="spinner" aria-hidden="true" />
-              <span>Sunucu uyandırılıyor, lütfen bekle...</span>
+                <div className="form-field">
+                  <label htmlFor="password">Oda Şifresi</label>
+                  <input
+                    id="password"
+                    type="password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    placeholder="Ortak oda şifresi"
+                    autoComplete="current-password"
+                    disabled={isLoading}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="room">Oda Adı</label>
+                  <input
+                    id="room"
+                    type="text"
+                    value={room}
+                    onChange={(event) => setRoom(event.target.value)}
+                    placeholder={DEFAULT_ROOM}
+                    disabled={isLoading}
+                  />
+                </div>
+
+                {isWakingUp && (
+                  <div className="form-info" role="status">
+                    <span className="spinner" aria-hidden="true" />
+                    <span>Sunucu uyandırılıyor, lütfen bekle...</span>
+                  </div>
+                )}
+
+                {error && (
+                  <div className="form-error" role="alert">
+                    {error}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  className="btn-connect"
+                  disabled={isLoading}
+                >
+                  {isLoading ? 'Bağlanıyor...' : 'Bağlan'}
+                </button>
+              </form>
             </div>
-          )}
 
-          {error && (
-            <div className="form-error" role="alert">
-              {error}
-            </div>
-          )}
-
-          <button type="submit" className="btn-connect" disabled={isLoading}>
-            {isLoading ? 'Bağlanıyor...' : 'Bağlan'}
-          </button>
-        </form>
+            {appVersion && (
+              <div className="app-version" aria-label="Uygulama sürümü">
+                v{appVersion}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   )

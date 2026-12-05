@@ -35,6 +35,15 @@ export interface SelectScreenSourcePayload {
   withAudio: boolean
 }
 
+export type UpdateStatus =
+  | { status: 'dev' }
+  | { status: 'checking' }
+  | { status: 'available'; version?: string }
+  | { status: 'downloading'; percent: number }
+  | { status: 'downloaded'; version?: string }
+  | { status: 'not-available' }
+  | { status: 'error'; message: string }
+
 export interface ElectronAPI {
   isElectron: boolean
   getPttStatus: () => Promise<PttStatus>
@@ -44,6 +53,10 @@ export interface ElectronAPI {
   onToggleMute: (cb: () => void) => () => void
   getScreenSources: () => Promise<ScreenSource[]>
   selectScreenSource: (payload: SelectScreenSourcePayload) => Promise<boolean>
+  getAppVersion: () => Promise<string>
+  checkForUpdates: () => Promise<UpdateStatus>
+  installUpdate: () => void
+  onUpdateStatus: (cb: (status: UpdateStatus) => void) => () => void
 }
 
 declare global {
