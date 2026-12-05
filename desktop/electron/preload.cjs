@@ -1,5 +1,26 @@
-const { contextBridge } = require('electron')
+const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
+  getPttStatus: () => ipcRenderer.invoke('ptt:status'),
+  configurePtt: (config) => ipcRenderer.send('ptt:configure', config),
+  setGlobalMuteShortcut: (config) => ipcRenderer.send('shortcut:setMute', config),
+  onPttState: (cb) => {
+    const listener = (_event, pressed) => {
+      cb(Boolean(pressed))
+    }
+    ipcRenderer.on('ptt:state', listener)
+    return () => {
+      ipcRenderer.removeListener('ptt:state', listener)
+    }
+  },
+  onToggleMute: (cb) => {
+    const listener = () => {
+      cb()
+    }
+    ipcRenderer.on('shortcut:toggleMute', listener)
+    return () => {
+      ipcRenderer.removeListener('shortcut:toggleMute', listener)
+    }
+  },
 })
