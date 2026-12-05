@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import type { CSSProperties, FormEvent } from 'react'
 import {
   LiveKitRoom,
-  RoomAudioRenderer,
   useConnectionState,
   useIsMuted,
   useIsSpeaking,
@@ -10,10 +9,29 @@ import {
   useMediaDeviceSelect,
   useParticipants,
   useRoomContext,
+  useTracks,
 } from '@livekit/components-react'
-import { ConnectionState, Track } from 'livekit-client'
-import type { Participant, RoomOptions } from 'livekit-client'
+import {
+  ConnectionState,
+  LocalAudioTrack,
+  RoomEvent,
+  Track,
+} from 'livekit-client'
+import type {
+  LocalTrackPublication,
+  Participant,
+  RemoteParticipant,
+  RemoteTrackPublication,
+  RoomConnectOptions,
+  RoomOptions,
+} from 'livekit-client'
+import ChatPanel from './components/ChatPanel'
+import CustomAudioRenderer from './components/CustomAudioRenderer'
+import ScreenPickerModal from './components/ScreenPickerModal'
+import type { ScreenShareSelection } from './components/ScreenPickerModal'
+import ScreenStage from './components/ScreenStage'
 import type { PttKey, PttStatus } from './types/electron'
+import { MicGainProcessor } from './utils/micGainProcessor'
 import {
   playDeafenOff,
   playDeafenOn,
@@ -34,6 +52,9 @@ const STORAGE_KEYS = {
   talkMode: 'ekip-ses:talkMode',
   pttKey: 'ekip-ses:pttKey',
   soundEnabled: 'ekip-ses:soundEnabled',
+  micVolume: 'ekip-ses:micVolume',
+  participantVolumes: 'ekip-ses:participantVolumes',
+  screenAudioVolume: 'ekip-ses:screenAudioVolume',
 } as const
 
 const DEFAULT_PTT_KEYS: PttKey[] = [
@@ -64,6 +85,10 @@ const ROOM_OPTIONS: RoomOptions = {
     noiseSuppression: true,
     autoGainControl: true,
   },
+}
+
+const CONNECT_OPTIONS: RoomConnectOptions = {
+  autoSubscribe: false,
 }
 
 type TalkMode = 'open' | 'ptt'
@@ -119,6 +144,49 @@ function loadSavedPttKey(): PttKey {
 function loadSavedSoundEnabled(): boolean {
   const saved = readStorage(STORAGE_KEYS.soundEnabled)
   return saved === null ? true : saved !== 'false'
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min
+  return Math.min(max, Math.max(min, Math.round(value)))
+}
+
+function loadSavedMicVolume(): number {
+  const saved = readStorage(STORAGE_KEYS.micVolume)
+  if (saved === null) return 100
+  const parsed = Number(saved)
+  return Number.isFinite(parsed) ? clampNumber(parsed, 0, 150) : 100
+}
+
+function loadSavedScreenAudioVolume(): number {
+  const saved = readStorage(STORAGE_KEYS.screenAudioVolume)
+  if (saved === null) return 100
+  const parsed = Number(saved)
+  return Number.isFinite(parsed) ? clampNumber(parsed, 0, 100) : 100
+}
+
+function loadSavedParticipantVolumes(): Record<string, number> {
+  const saved = readStorage(STORAGE_KEYS.participantVolumes)
+  if (!saved) return {}
+  try {
+    const parsed = JSON.parse(saved) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    const clean: Record<string, number> = {}
+    for (const [key, val] of Object.entries(parsed)) {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        clean[key] = clampNumber(val, 0, 100)
+      }
+    }
+    return clean
+  } catch {
+    return {}
+  }
+}
+
+function getParticipantVolumeKey(participant: Participant): string {
+  return (participant.name || participant.identity).trim().toLowerCase()
 }
 
 function getInitials(displayName: string): string {
@@ -211,6 +279,42 @@ function HeadphonesOffIcon() {
   )
 }
 
+function ScreenShareIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <line x1="8" x2="16" y1="21" y2="21" />
+      <line x1="12" x2="12" y1="17" y2="21" />
+    </svg>
+  )
+}
+
+function ChatIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  )
+}
+
 function SettingsIcon() {
   return (
     <svg
@@ -266,16 +370,72 @@ function LeaveIcon() {
   )
 }
 
+function VolumeOnIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+    </svg>
+  )
+}
+
+function VolumeMutedIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <line x1="23" x2="17" y1="9" y2="15" />
+      <line x1="17" x2="23" y1="9" y2="15" />
+    </svg>
+  )
+}
+
 interface ParticipantCardProps {
   participant: Participant
   isLocal: boolean
   isLocalDeafened: boolean
+  hasScreenShare: boolean
+  isWatchingThis: boolean
+  compact: boolean
+  userVolume: number
+  micVolume: number
+  onUserVolumeChange: (volumeKey: string, volume: number) => void
+  onToggleUserLocalMute: (volumeKey: string) => void
+  onMicVolumeChange: (volume: number) => void
+  onToggleWatch: (identity: string) => void
 }
 
 function ParticipantCard({
   participant,
   isLocal,
   isLocalDeafened,
+  hasScreenShare,
+  isWatchingThis,
+  compact,
+  userVolume,
+  micVolume,
+  onUserVolumeChange,
+  onToggleUserLocalMute,
+  onMicVolumeChange,
+  onToggleWatch,
 }: ParticipantCardProps) {
   const isSpeaking = useIsSpeaking(participant)
   const isMuted = useIsMuted({
@@ -284,14 +444,29 @@ function ParticipantCard({
   })
 
   const displayName = participant.name?.trim() || participant.identity
+  const volumeKey = getParticipantVolumeKey(participant)
   const initials = getInitials(displayName)
   const isSpeakingActive = isSpeaking && !isMuted
   const showDeafened = isLocal && isLocalDeafened
 
+  const remoteSliderStyle = {
+    '--slider-fill': `${userVolume}%`,
+  } as CSSProperties
+
+  const micSliderStyle = {
+    '--slider-fill': `${(micVolume / 150) * 100}%`,
+  } as CSSProperties
+
   return (
     <article
-      className={`participant-card${isSpeakingActive ? ' participant-card--speaking' : ''}`}
+      className={`participant-card${isSpeakingActive ? ' participant-card--speaking' : ''}${compact ? ' participant-card--compact' : ''}`}
     >
+      {hasScreenShare && !isLocal && (
+        <span className="live-badge" aria-label="Canlı ekran paylaşımı">
+          CANLI
+        </span>
+      )}
+
       <div
         className={`participant-avatar${isSpeakingActive ? ' participant-avatar--speaking' : ''}`}
         aria-hidden="true"
@@ -337,6 +512,95 @@ function ParticipantCard({
             </span>
           )}
         </div>
+
+        {hasScreenShare && !isLocal && (
+          <button
+            type="button"
+            className={`btn-watch${isWatchingThis ? ' btn-watch--active' : ''}`}
+            onClick={() => onToggleWatch(participant.identity)}
+          >
+            <ScreenShareIcon />
+            <span>{isWatchingThis ? 'İzleniyor' : 'Yayını İzle'}</span>
+          </button>
+        )}
+
+        {!isLocal ? (
+          <div className="card-volume-row">
+            <button
+              type="button"
+              className={`btn-volume-icon${userVolume === 0 ? ' btn-volume-icon--muted' : ''}`}
+              onClick={() => onToggleUserLocalMute(volumeKey)}
+              title={
+                userVolume === 0
+                  ? `${displayName} sesini aç`
+                  : `${displayName} sesini kendin için sustur`
+              }
+              aria-label={
+                userVolume === 0
+                  ? `${displayName} sesini aç`
+                  : `${displayName} sesini sustur`
+              }
+            >
+              {userVolume === 0 ? <VolumeMutedIcon /> : <VolumeOnIcon />}
+            </button>
+            <input
+              type="range"
+              className="volume-slider"
+              min={0}
+              max={100}
+              step={1}
+              value={userVolume}
+              style={remoteSliderStyle}
+              onChange={(event) =>
+                onUserVolumeChange(volumeKey, Number(event.target.value))
+              }
+              aria-label={`${displayName} ses seviyesi`}
+            />
+            <button
+              type="button"
+              className={`btn-volume-pct${userVolume === 0 ? ' btn-volume-pct--muted' : ''}`}
+              onClick={() => onToggleUserLocalMute(volumeKey)}
+              title={
+                userVolume === 0 ? 'Önceki sese dön' : 'Tek tıkla sustur (%0)'
+              }
+            >
+              %{userVolume}
+            </button>
+          </div>
+        ) : !compact ? (
+          <div className="card-volume-row" title="Kendi mikrofon giriş seviyen">
+            <button
+              type="button"
+              className={`btn-volume-icon${micVolume === 0 ? ' btn-volume-icon--muted' : ''}`}
+              onClick={() => onMicVolumeChange(100)}
+              title="Mikrofon seviyesini %100 yap"
+              aria-label="Mikrofon seviyesini %100 yap"
+            >
+              <MicOnIcon />
+            </button>
+            <input
+              type="range"
+              className="volume-slider volume-slider--mic"
+              min={0}
+              max={150}
+              step={1}
+              value={micVolume}
+              style={micSliderStyle}
+              onChange={(event) =>
+                onMicVolumeChange(Number(event.target.value))
+              }
+              aria-label="Kendi mikrofon seviyen"
+            />
+            <button
+              type="button"
+              className={`btn-volume-pct${micVolume > 100 ? ' btn-volume-pct--boost' : micVolume === 0 ? ' btn-volume-pct--muted' : ''}`}
+              onClick={() => onMicVolumeChange(100)}
+              title="Mikrofon seviyesini %100'e sıfırla"
+            >
+              %{micVolume}
+            </button>
+          </div>
+        ) : null}
       </div>
     </article>
   )
@@ -348,6 +612,8 @@ interface AudioSettingsModalProps {
   audioInputDevices: MediaDeviceInfo[]
   activeAudioInputId: string
   onSelectAudioInput: (deviceId: string) => void
+  micVolume: number
+  onMicVolumeChange: (volume: number) => void
   audioOutputDevices: MediaDeviceInfo[]
   activeAudioOutputId: string
   onSelectAudioOutput: (deviceId: string) => void
@@ -368,6 +634,8 @@ function AudioSettingsModal({
   audioInputDevices,
   activeAudioInputId,
   onSelectAudioInput,
+  micVolume,
+  onMicVolumeChange,
   audioOutputDevices,
   activeAudioOutputId,
   onSelectAudioOutput,
@@ -450,6 +718,45 @@ function AudioSettingsModal({
           </div>
 
           <div className="settings-field">
+            <div className="settings-slider-header">
+              <label htmlFor="mic-volume-slider">
+                Mikrofon Seviyesi: %{micVolume}
+              </label>
+              {micVolume !== 100 && (
+                <button
+                  type="button"
+                  className="btn-reset-gain"
+                  onClick={() => onMicVolumeChange(100)}
+                >
+                  %100 Sıfırla
+                </button>
+              )}
+            </div>
+            <input
+              id="mic-volume-slider"
+              type="range"
+              className="volume-slider volume-slider--mic volume-slider--settings"
+              min={0}
+              max={150}
+              step={1}
+              value={micVolume}
+              style={
+                {
+                  '--slider-fill': `${(micVolume / 150) * 100}%`,
+                } as CSSProperties
+              }
+              onChange={(event) =>
+                onMicVolumeChange(Number(event.target.value))
+              }
+            />
+            <div className="settings-range-marks" aria-hidden="true">
+              <span>%0</span>
+              <span>%100</span>
+              <span>%150</span>
+            </div>
+          </div>
+
+          <div className="settings-field">
             <label htmlFor="audio-output-select">Hoparlör</label>
             <select
               id="audio-output-select"
@@ -476,7 +783,11 @@ function AudioSettingsModal({
 
           <div className="settings-field">
             <span className="settings-label">Konuşma Modu</span>
-            <div className="mode-toggle" role="radiogroup" aria-label="Konuşma Modu">
+            <div
+              className="mode-toggle"
+              role="radiogroup"
+              aria-label="Konuşma Modu"
+            >
               <button
                 type="button"
                 role="radio"
@@ -547,7 +858,8 @@ function AudioSettingsModal({
             <div>
               <span className="settings-label">Sesli Bildirimler (Bip)</span>
               <p className="settings-hint">
-                Mikrofon ve kulaklık değişimlerinde hafif uyarı sesi çal
+                Mikrofon, kulaklık ve sohbet bildirimlerinde hafif uyarı sesi
+                çal
               </p>
             </div>
             <button
@@ -579,6 +891,13 @@ interface VoiceRoomViewProps {
   onPttKeyChange: (key: PttKey) => void
   soundEnabled: boolean
   onSoundEnabledChange: (enabled: boolean) => void
+  micVolume: number
+  onMicVolumeChange: (volume: number) => void
+  participantVolumes: Record<string, number>
+  onUserVolumeChange: (volumeKey: string, volume: number) => void
+  onToggleUserLocalMute: (volumeKey: string) => void
+  screenAudioVolume: number
+  onScreenAudioVolumeChange: (volume: number) => void
   isElectron: boolean
   pttStatus: PttStatus
 }
@@ -596,17 +915,37 @@ function VoiceRoomView({
   onPttKeyChange,
   soundEnabled,
   onSoundEnabledChange,
+  micVolume,
+  onMicVolumeChange,
+  participantVolumes,
+  onUserVolumeChange,
+  onToggleUserLocalMute,
+  screenAudioVolume,
+  onScreenAudioVolumeChange,
   isElectron,
   pttStatus,
 }: VoiceRoomViewProps) {
   const room = useRoomContext()
   const participants = useParticipants()
-  const { localParticipant, isMicrophoneEnabled, lastMicrophoneError } =
-    useLocalParticipant()
+  const {
+    localParticipant,
+    isMicrophoneEnabled,
+    isScreenShareEnabled,
+    microphoneTrack,
+    lastMicrophoneError,
+  } = useLocalParticipant()
   const connectionState = useConnectionState()
+  const allScreenShareTracks = useTracks([Track.Source.ScreenShare], {
+    onlySubscribed: false,
+  })
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+  const [isScreenPickerOpen, setIsScreenPickerOpen] = useState(false)
+  const [isChatOpen, setIsChatOpen] = useState(false)
+  const [unreadCount, setUnreadCount] = useState(0)
+  const [watchingIdentity, setWatchingIdentity] = useState<string | null>(null)
   const [isTogglingMic, setIsTogglingMic] = useState(false)
+  const [isTogglingScreen, setIsTogglingScreen] = useState(false)
   const [isPttActive, setIsPttActive] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
 
@@ -638,12 +977,16 @@ function VoiceRoomView({
 
   const isConnected = connectionState === ConnectionState.Connected
 
-  // Güncel state değerlerini IPC callback'leri ve zamanlayıcılar için ref'lerde tut
+  // Güncel state değerlerini IPC callback'leri, oda event'leri ve zamanlayıcılar için ref'lerde tut
   const micBeforeDeafenRef = useRef(false)
   const pttReleaseTimerRef = useRef<number | null>(null)
   const appliedInputRef = useRef(false)
   const appliedOutputRef = useRef(false)
   const isTogglingMicRef = useRef(false)
+  const watchingIdentityRef = useRef<string | null>(null)
+  const micProcessorRef = useRef<MicGainProcessor | null>(null)
+  const attachedMicTrackRef = useRef<LocalAudioTrack | null>(null)
+  const attachingMicTrackRef = useRef<LocalAudioTrack | null>(null)
 
   const isConnectedRef = useRef(isConnected)
   const isDeafenedRef = useRef(isDeafened)
@@ -651,6 +994,7 @@ function VoiceRoomView({
   const talkModeRef = useRef(talkMode)
   const pttKeyRef = useRef(pttKey)
   const soundEnabledRef = useRef(soundEnabled)
+  const micVolumeRef = useRef(micVolume)
 
   useEffect(() => {
     isConnectedRef.current = isConnected
@@ -670,6 +1014,41 @@ function VoiceRoomView({
   useEffect(() => {
     soundEnabledRef.current = soundEnabled
   }, [soundEnabled])
+  useEffect(() => {
+    micVolumeRef.current = micVolume
+    micProcessorRef.current?.setGain(micVolume / 100)
+  }, [micVolume])
+
+  const attachMicGainProcessor = useCallback(async (track: LocalAudioTrack) => {
+    if (
+      attachedMicTrackRef.current === track ||
+      attachingMicTrackRef.current === track
+    ) {
+      return
+    }
+    attachingMicTrackRef.current = track
+    const processor = new MicGainProcessor(micVolumeRef.current / 100)
+    try {
+      await track.setProcessor(processor)
+      attachedMicTrackRef.current = track
+      micProcessorRef.current = processor
+      processor.setGain(micVolumeRef.current / 100)
+    } catch {
+      // Track erken durduysa veya audioContext henüz hazır değilse sessizce geç
+    } finally {
+      if (attachingMicTrackRef.current === track) {
+        attachingMicTrackRef.current = null
+      }
+    }
+  }, [])
+
+  // Yerel mikrofon track'i açıldığında veya değiştiğinde MicGainProcessor bağla
+  useEffect(() => {
+    const track = microphoneTrack?.track
+    if (track instanceof LocalAudioTrack) {
+      void attachMicGainProcessor(track)
+    }
+  }, [microphoneTrack, attachMicGainProcessor])
 
   const playCue = useCallback((fn: () => void) => {
     if (soundEnabledRef.current) {
@@ -684,9 +1063,192 @@ function VoiceRoomView({
     }
   }, [])
 
+  // Belirli bir uzak katılımcının ekran paylaşımı + ekran sesi aboneliklerini yönet
+  const setParticipantScreenSubscription = useCallback(
+    (targetIdentity: string, subscribed: boolean) => {
+      const remote = room.remoteParticipants.get(targetIdentity)
+      if (!remote) return
+      for (const publication of remote.trackPublications.values()) {
+        if (
+          publication.source === Track.Source.ScreenShare ||
+          publication.source === Track.Source.ScreenShareAudio
+        ) {
+          publication.setSubscribed(subscribed)
+        }
+      }
+    },
+    [room],
+  )
+
+  // Kota dostu abonelik: tüm uzak mikrofonlara otomatik abone ol, ekran paylaşımlarına yalnızca izleniyorsa abone ol
+  useEffect(() => {
+    const syncSubscriptions = () => {
+      for (const remote of room.remoteParticipants.values()) {
+        for (const publication of remote.trackPublications.values()) {
+          if (publication.source === Track.Source.Microphone) {
+            publication.setSubscribed(true)
+          } else if (
+            (publication.source === Track.Source.ScreenShare ||
+              publication.source === Track.Source.ScreenShareAudio) &&
+            remote.identity === watchingIdentityRef.current
+          ) {
+            publication.setSubscribed(true)
+          }
+        }
+      }
+    }
+
+    const handleTrackPublished = (
+      publication: RemoteTrackPublication,
+      participant: RemoteParticipant,
+    ) => {
+      if (publication.source === Track.Source.Microphone) {
+        publication.setSubscribed(true)
+        return
+      }
+      if (
+        (publication.source === Track.Source.ScreenShare ||
+          publication.source === Track.Source.ScreenShareAudio) &&
+        participant.identity === watchingIdentityRef.current
+      ) {
+        publication.setSubscribed(true)
+      }
+    }
+
+    const handleTrackUnpublished = (
+      publication: RemoteTrackPublication,
+      participant: RemoteParticipant,
+    ) => {
+      if (
+        publication.source === Track.Source.ScreenShare &&
+        participant.identity === watchingIdentityRef.current
+      ) {
+        watchingIdentityRef.current = null
+        setWatchingIdentity(null)
+      }
+    }
+
+    const handleParticipantDisconnected = (participant: RemoteParticipant) => {
+      if (participant.identity === watchingIdentityRef.current) {
+        watchingIdentityRef.current = null
+        setWatchingIdentity(null)
+      }
+    }
+
+    const handleLocalTrackPublished = (publication: LocalTrackPublication) => {
+      if (
+        publication.source === Track.Source.Microphone &&
+        publication.track instanceof LocalAudioTrack
+      ) {
+        void attachMicGainProcessor(publication.track)
+      }
+    }
+
+    const handleLocalTrackUnpublished = (
+      publication: LocalTrackPublication,
+    ) => {
+      if (
+        publication.source === Track.Source.Microphone &&
+        publication.track === attachedMicTrackRef.current
+      ) {
+        attachedMicTrackRef.current = null
+        micProcessorRef.current = null
+      }
+    }
+
+    if (isConnected) {
+      syncSubscriptions()
+    }
+
+    room.on(RoomEvent.TrackPublished, handleTrackPublished)
+    room.on(RoomEvent.TrackUnpublished, handleTrackUnpublished)
+    room.on(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected)
+    room.on(RoomEvent.LocalTrackPublished, handleLocalTrackPublished)
+    room.on(RoomEvent.LocalTrackUnpublished, handleLocalTrackUnpublished)
+    room.on(RoomEvent.Reconnected, syncSubscriptions)
+
+    return () => {
+      room.off(RoomEvent.TrackPublished, handleTrackPublished)
+      room.off(RoomEvent.TrackUnpublished, handleTrackUnpublished)
+      room.off(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected)
+      room.off(RoomEvent.LocalTrackPublished, handleLocalTrackPublished)
+      room.off(RoomEvent.LocalTrackUnpublished, handleLocalTrackUnpublished)
+      room.off(RoomEvent.Reconnected, syncSubscriptions)
+    }
+  }, [room, isConnected, attachMicGainProcessor])
+
+  const remoteScreenTracks = useMemo(
+    () => allScreenShareTracks.filter((trackRef) => !trackRef.participant.isLocal),
+    [allScreenShareTracks],
+  )
+
+  const remoteSharerIdentities = useMemo(
+    () =>
+      new Set(
+        remoteScreenTracks.map((trackRef) => trackRef.participant.identity),
+      ),
+    [remoteScreenTracks],
+  )
+
+  const watchedScreenTrack = useMemo(() => {
+    if (!watchingIdentity) return null
+    return (
+      remoteScreenTracks.find(
+        (trackRef) =>
+          trackRef.participant.identity === watchingIdentity &&
+          trackRef.publication.isSubscribed &&
+          Boolean(trackRef.publication.track),
+      ) ?? null
+    )
+  }, [remoteScreenTracks, watchingIdentity])
+
+  const watchedPresenterName = useMemo(() => {
+    if (!watchingIdentity) return ''
+    const match = remoteScreenTracks.find(
+      (trackRef) => trackRef.participant.identity === watchingIdentity,
+    )
+    return (
+      match?.participant.name?.trim() ||
+      match?.participant.identity ||
+      watchingIdentity
+    )
+  }, [remoteScreenTracks, watchingIdentity])
+
+  const handleToggleWatch = useCallback(
+    (identity: string) => {
+      const previous = watchingIdentityRef.current
+      if (previous === identity) {
+        setParticipantScreenSubscription(identity, false)
+        watchingIdentityRef.current = null
+        setWatchingIdentity(null)
+        return
+      }
+      if (previous) {
+        setParticipantScreenSubscription(previous, false)
+      }
+      watchingIdentityRef.current = identity
+      setWatchingIdentity(identity)
+      setParticipantScreenSubscription(identity, true)
+    },
+    [setParticipantScreenSubscription],
+  )
+
+  const handleStopWatching = useCallback(() => {
+    const previous = watchingIdentityRef.current
+    if (previous) {
+      setParticipantScreenSubscription(previous, false)
+    }
+    watchingIdentityRef.current = null
+    setWatchingIdentity(null)
+  }, [setParticipantScreenSubscription])
+
   // Odaya bağlandığında kayıtlı mikrofon cihazını uygula
   useEffect(() => {
-    if (!isConnected || appliedInputRef.current || audioInputDevices.length === 0) {
+    if (
+      !isConnected ||
+      appliedInputRef.current ||
+      audioInputDevices.length === 0
+    ) {
       return
     }
     const savedId = readStorage(STORAGE_KEYS.audioInputId)
@@ -702,7 +1264,11 @@ function VoiceRoomView({
 
   // Odaya bağlandığında kayıtlı hoparlör cihazını uygula
   useEffect(() => {
-    if (!isConnected || appliedOutputRef.current || audioOutputDevices.length === 0) {
+    if (
+      !isConnected ||
+      appliedOutputRef.current ||
+      audioOutputDevices.length === 0
+    ) {
       return
     }
     const savedId = readStorage(STORAGE_KEYS.audioOutputId)
@@ -750,7 +1316,6 @@ function VoiceRoomView({
 
     try {
       if (isDeafenedRef.current) {
-        // Deafen açıkken mikrofona basılırsa Deafen otomatik kapansın
         micBeforeDeafenRef.current = false
         onSetDeafened(false)
         if (talkModeRef.current === 'open') {
@@ -827,6 +1392,159 @@ function VoiceRoomView({
     onSetDeafened,
     playCue,
   ])
+
+  const handleStopScreenShare = useCallback(async () => {
+    if (isTogglingScreen) return
+    setIsTogglingScreen(true)
+    setActionError(null)
+    onClearNotice()
+    try {
+      await localParticipant.setScreenShareEnabled(false)
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Ekran paylaşımı durdurulamadı.'
+      setActionError(message)
+    } finally {
+      setIsTogglingScreen(false)
+    }
+  }, [isTogglingScreen, localParticipant, onClearNotice])
+
+  const handleScreenShareClick = useCallback(async () => {
+    if (!isConnectedRef.current || isTogglingScreen) return
+    setActionError(null)
+    onClearNotice()
+
+    if (isScreenShareEnabled) {
+      await handleStopScreenShare()
+      return
+    }
+
+    if (window.electronAPI?.getScreenSources) {
+      setIsScreenPickerOpen(true)
+      return
+    }
+
+    setIsTogglingScreen(true)
+    try {
+      await localParticipant.setScreenShareEnabled(
+        true,
+        {
+          resolution: { width: 1920, height: 1080, frameRate: 30 },
+          contentHint: 'motion',
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        },
+        {
+          videoCodec: 'h264',
+          simulcast: false,
+          degradationPreference: 'maintain-resolution',
+          screenShareEncoding: { maxBitrate: 4_000_000, maxFramerate: 30 },
+        },
+      )
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.name === 'NotAllowedError' || err.name === 'AbortError')
+      ) {
+        return
+      }
+      setActionError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Ekran paylaşımı başlatılamadı.',
+      )
+    } finally {
+      setIsTogglingScreen(false)
+    }
+  }, [
+    handleStopScreenShare,
+    isScreenShareEnabled,
+    isTogglingScreen,
+    localParticipant,
+    onClearNotice,
+  ])
+
+  const handleConfirmScreenShare = useCallback(
+    async ({
+      sourceId,
+      width,
+      height,
+      fps,
+      maxBitrate,
+      contentHint,
+      withAudio,
+    }: ScreenShareSelection) => {
+      setIsScreenPickerOpen(false)
+      const api = window.electronAPI
+      if (!api?.selectScreenSource || !isConnectedRef.current) return
+
+      setIsTogglingScreen(true)
+      setActionError(null)
+      onClearNotice()
+      try {
+        const selected = await api.selectScreenSource({ sourceId, withAudio })
+        if (!selected) {
+          setActionError('Seçilen ekran kaynağı hazırlanamadı.')
+          return
+        }
+
+        await localParticipant.setScreenShareEnabled(
+          true,
+          {
+            resolution: { width, height, frameRate: fps },
+            contentHint,
+            audio: withAudio
+              ? {
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                }
+              : false,
+          },
+          {
+            videoCodec: 'h264',
+            simulcast: false,
+            degradationPreference: 'maintain-resolution',
+            screenShareEncoding: { maxBitrate, maxFramerate: fps },
+          },
+        )
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          (err.name === 'NotAllowedError' || err.name === 'AbortError')
+        ) {
+          return
+        }
+        setActionError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Ekran paylaşımı başlatılamadı.',
+        )
+      } finally {
+        setIsTogglingScreen(false)
+      }
+    },
+    [localParticipant, onClearNotice],
+  )
+
+  const handleToggleChat = useCallback(() => {
+    setIsChatOpen((prev) => {
+      const next = !prev
+      if (next) {
+        setUnreadCount(0)
+      }
+      return next
+    })
+  }, [])
+
+  const handleUnreadMessages = useCallback((count: number) => {
+    setUnreadCount((prev) => prev + count)
+  }, [])
 
   const handleModeSwitchInRoom = useCallback(
     (nextMode: TalkMode) => {
@@ -973,11 +1691,10 @@ function VoiceRoomView({
   const activeError =
     actionError || notice || lastMicrophoneError?.message || null
 
-  const pttActiveInElectron = talkMode === 'ptt' && isElectron && pttStatus.available
+  const pttActiveInElectron =
+    talkMode === 'ptt' && isElectron && pttStatus.available
   const isMicButtonDisabled =
-    isTogglingMic ||
-    !isConnected ||
-    (pttActiveInElectron && !isDeafened)
+    isTogglingMic || !isConnected || (pttActiveInElectron && !isDeafened)
 
   const micButtonLabel = isDeafened
     ? 'Mikrofon Kapalı'
@@ -986,6 +1703,8 @@ function VoiceRoomView({
       : isMicrophoneEnabled
         ? 'Mikrofon Açık'
         : 'Mikrofon Kapalı'
+
+  const isWatchingStream = watchingIdentity !== null
 
   return (
     <div className="room-layout">
@@ -1015,30 +1734,89 @@ function VoiceRoomView({
         </button>
       </header>
 
-      <main className="room-main">
-        {activeError && (
-          <div className="room-alert" role="alert">
-            {activeError}
+      {isScreenShareEnabled && (
+        <div className="sharing-banner" role="status">
+          <div className="sharing-banner-left">
+            <span className="live-dot" aria-hidden="true" />
+            <span>Ekranını paylaşıyorsun</span>
           </div>
-        )}
+          <button
+            type="button"
+            className="btn-banner-stop"
+            onClick={() => void handleStopScreenShare()}
+            disabled={isTogglingScreen}
+          >
+            Durdur
+          </button>
+        </div>
+      )}
 
-        {sortedParticipants.length === 0 ? (
-          <div className="room-empty">
-            <p>Odaya bağlanılıyor...</p>
-          </div>
-        ) : (
-          <section className="participants-grid" aria-label="Katılımcılar">
-            {sortedParticipants.map((participant) => (
-              <ParticipantCard
-                key={participant.identity}
-                participant={participant}
-                isLocal={participant.isLocal}
-                isLocalDeafened={isDeafened}
-              />
-            ))}
-          </section>
-        )}
-      </main>
+      <div className="room-workspace">
+        <main
+          className={`room-main${isWatchingStream ? ' room-main--watching' : ''}`}
+        >
+          {activeError && (
+            <div className="room-alert" role="alert">
+              {activeError}
+            </div>
+          )}
+
+          {isWatchingStream && (
+            <ScreenStage
+              presenterName={watchedPresenterName}
+              trackRef={watchedScreenTrack}
+              audioVolume={screenAudioVolume}
+              onAudioVolumeChange={onScreenAudioVolumeChange}
+              onStopWatching={handleStopWatching}
+            />
+          )}
+
+          {sortedParticipants.length === 0 ? (
+            <div className="room-empty">
+              <p>Odaya bağlanılıyor...</p>
+            </div>
+          ) : (
+            <section
+              className={
+                isWatchingStream ? 'participants-strip' : 'participants-grid'
+              }
+              aria-label="Katılımcılar"
+            >
+              {sortedParticipants.map((participant) => {
+                const volumeKey = getParticipantVolumeKey(participant)
+                const userVolume = participantVolumes[volumeKey] ?? 100
+                return (
+                  <ParticipantCard
+                    key={participant.identity}
+                    participant={participant}
+                    isLocal={participant.isLocal}
+                    isLocalDeafened={isDeafened}
+                    hasScreenShare={remoteSharerIdentities.has(
+                      participant.identity,
+                    )}
+                    isWatchingThis={watchingIdentity === participant.identity}
+                    compact={isWatchingStream}
+                    userVolume={userVolume}
+                    micVolume={micVolume}
+                    onUserVolumeChange={onUserVolumeChange}
+                    onToggleUserLocalMute={onToggleUserLocalMute}
+                    onMicVolumeChange={onMicVolumeChange}
+                    onToggleWatch={handleToggleWatch}
+                  />
+                )
+              })}
+            </section>
+          )}
+        </main>
+
+        <ChatPanel
+          isOpen={isChatOpen}
+          onClose={() => setIsChatOpen(false)}
+          isDeafened={isDeafened}
+          soundEnabled={soundEnabled}
+          onUnreadMessages={handleUnreadMessages}
+        />
+      </div>
 
       <footer className="room-controls">
         <div className="controls-group">
@@ -1074,6 +1852,34 @@ function VoiceRoomView({
           >
             {isDeafened ? <HeadphonesOffIcon /> : <HeadphonesOnIcon />}
             <span>{isDeafened ? 'Kulaklık Kapalı' : 'Kulaklık'}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`btn-control btn-screen${isScreenShareEnabled ? ' btn-screen--active' : ''}`}
+            onClick={() => void handleScreenShareClick()}
+            disabled={!isConnected || isTogglingScreen}
+            aria-pressed={isScreenShareEnabled}
+          >
+            <ScreenShareIcon />
+            <span>
+              {isScreenShareEnabled ? 'Paylaşımı Durdur' : 'Ekran Paylaş'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className={`btn-control btn-chat${isChatOpen ? ' btn-chat--active' : ''}`}
+            onClick={handleToggleChat}
+            aria-expanded={isChatOpen}
+          >
+            <ChatIcon />
+            <span>Sohbet</span>
+            {!isChatOpen && unreadCount > 0 && (
+              <span className="unread-badge" aria-label={`${unreadCount} okunmamış mesaj`}>
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </span>
+            )}
           </button>
 
           <button
@@ -1115,6 +1921,8 @@ function VoiceRoomView({
         audioInputDevices={audioInputDevices}
         activeAudioInputId={activeAudioInputId}
         onSelectAudioInput={handleSelectAudioInput}
+        micVolume={micVolume}
+        onMicVolumeChange={onMicVolumeChange}
         audioOutputDevices={audioOutputDevices}
         activeAudioOutputId={activeAudioOutputId}
         onSelectAudioOutput={handleSelectAudioOutput}
@@ -1129,6 +1937,12 @@ function VoiceRoomView({
         pttAvailable={pttStatus.available}
         soundEnabled={soundEnabled}
         onSoundEnabledChange={onSoundEnabledChange}
+      />
+
+      <ScreenPickerModal
+        isOpen={isScreenPickerOpen}
+        onClose={() => setIsScreenPickerOpen(false)}
+        onConfirm={(selection) => void handleConfirmScreenShare(selection)}
       />
     </div>
   )
@@ -1150,6 +1964,15 @@ export default function App() {
   const [soundEnabled, setSoundEnabled] = useState<boolean>(
     loadSavedSoundEnabled,
   )
+  const [micVolume, setMicVolume] = useState<number>(loadSavedMicVolume)
+  const [participantVolumes, setParticipantVolumes] = useState<
+    Record<string, number>
+  >(loadSavedParticipantVolumes)
+  const [screenAudioVolume, setScreenAudioVolume] = useState<number>(
+    loadSavedScreenAudioVolume,
+  )
+
+  const previousUserVolumesRef = useRef<Record<string, number>>({})
 
   const isElectron = Boolean(window.electronAPI?.isElectron)
   const [pttStatus, setPttStatus] = useState<PttStatus>({
@@ -1208,6 +2031,50 @@ export default function App() {
   const handleSoundEnabledChange = useCallback((enabled: boolean) => {
     setSoundEnabled(enabled)
     writeStorage(STORAGE_KEYS.soundEnabled, String(enabled))
+  }, [])
+
+  const handleMicVolumeChange = useCallback((volume: number) => {
+    const next = clampNumber(volume, 0, 150)
+    setMicVolume(next)
+    writeStorage(STORAGE_KEYS.micVolume, String(next))
+  }, [])
+
+  const handleScreenAudioVolumeChange = useCallback((volume: number) => {
+    const next = clampNumber(volume, 0, 100)
+    setScreenAudioVolume(next)
+    writeStorage(STORAGE_KEYS.screenAudioVolume, String(next))
+  }, [])
+
+  const handleUserVolumeChange = useCallback(
+    (volumeKey: string, volume: number) => {
+      const next = clampNumber(volume, 0, 100)
+      if (next > 0) {
+        previousUserVolumesRef.current[volumeKey] = next
+      }
+      setParticipantVolumes((prev) => {
+        const updated = { ...prev, [volumeKey]: next }
+        writeStorage(STORAGE_KEYS.participantVolumes, JSON.stringify(updated))
+        return updated
+      })
+    },
+    [],
+  )
+
+  const handleToggleUserLocalMute = useCallback((volumeKey: string) => {
+    setParticipantVolumes((prev) => {
+      const current = prev[volumeKey] ?? 100
+      let next: number
+      if (current > 0) {
+        previousUserVolumesRef.current[volumeKey] = current
+        next = 0
+      } else {
+        const restored = previousUserVolumesRef.current[volumeKey]
+        next = restored && restored > 0 ? restored : 100
+      }
+      const updated = { ...prev, [volumeKey]: next }
+      writeStorage(STORAGE_KEYS.participantVolumes, JSON.stringify(updated))
+      return updated
+    })
   }, [])
 
   const handleLeave = useCallback(() => {
@@ -1329,6 +2196,7 @@ export default function App() {
         token={session.token}
         serverUrl={session.url}
         options={ROOM_OPTIONS}
+        connectOptions={CONNECT_OPTIONS}
         connect={true}
         audio={session.initialAudio}
         video={false}
@@ -1336,7 +2204,11 @@ export default function App() {
         onError={handleRoomError}
         onMediaDeviceFailure={handleMediaDeviceFailure}
       >
-        <RoomAudioRenderer muted={isDeafened} />
+        <CustomAudioRenderer
+          isDeafened={isDeafened}
+          participantVolumes={participantVolumes}
+          screenAudioVolume={screenAudioVolume}
+        />
         <VoiceRoomView
           roomName={session.room}
           notice={roomNotice}
@@ -1350,6 +2222,13 @@ export default function App() {
           onPttKeyChange={handlePttKeyChange}
           soundEnabled={soundEnabled}
           onSoundEnabledChange={handleSoundEnabledChange}
+          micVolume={micVolume}
+          onMicVolumeChange={handleMicVolumeChange}
+          participantVolumes={participantVolumes}
+          onUserVolumeChange={handleUserVolumeChange}
+          onToggleUserLocalMute={handleToggleUserLocalMute}
+          screenAudioVolume={screenAudioVolume}
+          onScreenAudioVolumeChange={handleScreenAudioVolumeChange}
           isElectron={isElectron}
           pttStatus={pttStatus}
         />

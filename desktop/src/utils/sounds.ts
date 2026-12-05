@@ -21,6 +21,7 @@ function scheduleTone(
   durationSec: number,
   startFreq: number,
   endFreq: number,
+  peakGain = BEEP_GAIN,
 ): void {
   const osc = ctx.createOscillator()
   const gain = ctx.createGain()
@@ -33,7 +34,7 @@ function scheduleTone(
 
   const attack = Math.min(0.006, durationSec * 0.25)
   gain.gain.setValueAtTime(0.0001, startTime)
-  gain.gain.linearRampToValueAtTime(BEEP_GAIN, startTime + attack)
+  gain.gain.linearRampToValueAtTime(peakGain, startTime + attack)
   gain.gain.exponentialRampToValueAtTime(0.0001, startTime + durationSec)
 
   osc.connect(gain)
@@ -84,6 +85,17 @@ export function playDeafenOff(): void {
     const now = ctx.currentTime
     scheduleTone(ctx, now, 0.045, 500, 560)
     scheduleTone(ctx, now + 0.065, 0.05, 660, 780)
+  } catch {
+    // Ses çalınamazsa sessizce geç
+  }
+}
+
+export function playChatPing(): void {
+  try {
+    const ctx = getAudioContext()
+    if (!ctx) return
+    const now = ctx.currentTime
+    scheduleTone(ctx, now, 0.045, 880, 1046, 0.045)
   } catch {
     // Ses çalınamazsa sessizce geç
   }

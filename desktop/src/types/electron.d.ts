@@ -23,6 +23,18 @@ export interface MuteShortcutConfig {
   accelerator?: string
 }
 
+export interface ScreenSource {
+  id: string
+  name: string
+  thumbnail: string
+  isScreen: boolean
+}
+
+export interface SelectScreenSourcePayload {
+  sourceId: string
+  withAudio: boolean
+}
+
 export interface ElectronAPI {
   isElectron: boolean
   getPttStatus: () => Promise<PttStatus>
@@ -30,6 +42,8 @@ export interface ElectronAPI {
   setGlobalMuteShortcut: (config: MuteShortcutConfig) => void
   onPttState: (cb: (pressed: boolean) => void) => () => void
   onToggleMute: (cb: () => void) => () => void
+  getScreenSources: () => Promise<ScreenSource[]>
+  selectScreenSource: (payload: SelectScreenSourcePayload) => Promise<boolean>
 }
 
 declare global {

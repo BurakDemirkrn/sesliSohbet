@@ -23,4 +23,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('shortcut:toggleMute', listener)
     }
   },
+  getScreenSources: () => ipcRenderer.invoke('screen:getSources'),
+  selectScreenSource: (payload) =>
+    ipcRenderer.invoke('screen:selectSource', payload),
 })
