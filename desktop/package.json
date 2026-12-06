@@ -1,7 +1,7 @@
 {
   "name": "desktop",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Arkadaş grubu için sade sesli sohbet uygulaması",
   "author": "BurakDemirkrn",
   "type": "module",

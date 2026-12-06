@@ -8,11 +8,12 @@ const {
   shell,
 } = require('electron')
 const { autoUpdater } = require('electron-updater')
+const fs = require('fs')
 const path = require('path')
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
-autoUpdater.autoDownload = true
+autoUpdater.autoDownload = false
 autoUpdater.autoInstallOnAppQuit = true
 
 const ALLOWED_PERMISSIONS = new Set([
@@ -46,7 +47,16 @@ let pttKeyPressed = false
 let mainWindow = null
 let registeredMuteAccelerator = null
 let pendingScreenShare = null
+
+let isCheckingUpdate = false
+let isDownloadingUpdate = false
+let isUpdateDownloaded = false
+let lastUpdateCheckAt = 0
 let updateCheckTimer = null
+let updateCheckInterval = null
+
+const UPDATE_CHECK_COOLDOWN_MS = 60 * 1000
+const UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 1000
 
 function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -58,16 +68,54 @@ function sendUpdateStatus(payload) {
   sendToRenderer('update:status', payload)
 }
 
+function clearUpdateTimers() {
+  if (updateCheckTimer !== null) {
+    clearTimeout(updateCheckTimer)
+    updateCheckTimer = null
+  }
+  if (updateCheckInterval !== null) {
+    clearInterval(updateCheckInterval)
+    updateCheckInterval = null
+  }
+}
+
+function safeCheckForUpdates(force = false) {
+  if (!app.isPackaged) return false
+  if (isCheckingUpdate || isDownloadingUpdate || isUpdateDownloaded) {
+    return false
+  }
+
+  const now = Date.now()
+  if (!force && now - lastUpdateCheckAt < UPDATE_CHECK_COOLDOWN_MS) {
+    return false
+  }
+
+  isCheckingUpdate = true
+  lastUpdateCheckAt = now
+
+  autoUpdater.checkForUpdates().catch((err) => {
+    isCheckingUpdate = false
+    console.error('[autoUpdater]', err)
+  })
+  return true
+}
+
 function setupAutoUpdater() {
   autoUpdater.on('checking-for-update', () => {
     sendUpdateStatus({ status: 'checking' })
   })
 
   autoUpdater.on('update-available', (info) => {
+    isCheckingUpdate = false
     sendUpdateStatus({
       status: 'available',
       version: info && info.version ? info.version : undefined,
     })
+  })
+
+  autoUpdater.on('update-not-available', () => {
+    isCheckingUpdate = false
+    sendUpdateStatus({ status: 'not-available' })
   })
 
   autoUpdater.on('download-progress', (progress) => {
@@ -79,23 +127,39 @@ function setupAutoUpdater() {
   })
 
   autoUpdater.on('update-downloaded', (info) => {
+    isDownloadingUpdate = false
+    isUpdateDownloaded = true
     sendUpdateStatus({
       status: 'downloaded',
       version: info && info.version ? info.version : undefined,
     })
   })
 
-  autoUpdater.on('update-not-available', () => {
-    sendUpdateStatus({ status: 'not-available' })
-  })
-
   autoUpdater.on('error', (err) => {
+    isCheckingUpdate = false
+    isDownloadingUpdate = false
     console.error('[autoUpdater]', err)
     sendUpdateStatus({
       status: 'error',
       message: (err && err.message) || 'Güncelleme hatası',
     })
   })
+}
+
+function resolveWindowIconPath() {
+  const candidates = app.isPackaged
+    ? [
+        path.join(__dirname, '../dist/icon.png'),
+        path.join(__dirname, '../public/icon.png'),
+        path.join(__dirname, '../build/icon.png'),
+      ]
+    : [
+        path.join(__dirname, '../public/icon.png'),
+        path.join(__dirname, '../build/icon.png'),
+        path.join(__dirname, '../dist/icon.png'),
+      ]
+
+  return candidates.find((candidate) => fs.existsSync(candidate))
 }
 
 function ensureUiohookLoaded() {
@@ -188,20 +252,32 @@ function unregisterMuteShortcut() {
 function setupIpcHandlers() {
   ipcMain.handle('update:getVersion', () => app.getVersion())
 
-  ipcMain.handle('update:check', async () => {
+  ipcMain.handle('update:check', () => {
     if (!app.isPackaged) {
       return { status: 'dev' }
     }
-    try {
-      await autoUpdater.checkForUpdates()
-      return { status: 'checking' }
-    } catch (err) {
-      console.error('[autoUpdater]', err)
-      return {
-        status: 'error',
-        message: (err && err.message) || 'Güncelleme hatası',
-      }
+    if (isUpdateDownloaded) {
+      return { status: 'downloaded' }
     }
+    if (isDownloadingUpdate) {
+      return { status: 'downloading', percent: 0 }
+    }
+    safeCheckForUpdates(true)
+    return { status: 'checking' }
+  })
+
+  ipcMain.on('update:download', () => {
+    if (!app.isPackaged || isDownloadingUpdate || isUpdateDownloaded) return
+    isDownloadingUpdate = true
+    sendUpdateStatus({ status: 'downloading', percent: 0 })
+    autoUpdater.downloadUpdate().catch((err) => {
+      isDownloadingUpdate = false
+      console.error('[autoUpdater]', err)
+      sendUpdateStatus({
+        status: 'error',
+        message: (err && err.message) || 'Güncelleme indirilemedi',
+      })
+    })
   })
 
   ipcMain.on('update:install', () => {
@@ -357,9 +433,7 @@ function setupDisplayMediaHandler() {
 }
 
 function createWindow() {
-  const windowIconPath = app.isPackaged
-    ? path.join(__dirname, '../dist/icon.png')
-    : path.join(__dirname, '../public/icon.png')
+  const windowIconPath = resolveWindowIconPath()
 
   mainWindow = new BrowserWindow({
     width: 1080,
@@ -370,7 +444,7 @@ function createWindow() {
     autoHideMenuBar: true,
     fullscreenable: true,
     title: 'Sesli Sohbet',
-    icon: windowIconPath,
+    ...(windowIconPath ? { icon: windowIconPath } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -392,17 +466,22 @@ function createWindow() {
 
   mainWindow.webContents.once('did-finish-load', () => {
     if (!app.isPackaged) return
+    clearUpdateTimers()
     updateCheckTimer = setTimeout(() => {
       updateCheckTimer = null
-      autoUpdater.checkForUpdates().catch(() => {})
+      safeCheckForUpdates(true)
     }, 3000)
+    updateCheckInterval = setInterval(() => {
+      safeCheckForUpdates(false)
+    }, UPDATE_CHECK_INTERVAL_MS)
+  })
+
+  mainWindow.on('focus', () => {
+    safeCheckForUpdates(false)
   })
 
   mainWindow.on('closed', () => {
-    if (updateCheckTimer !== null) {
-      clearTimeout(updateCheckTimer)
-      updateCheckTimer = null
-    }
+    clearUpdateTimers()
     stopPttHook()
     globalShortcut.unregisterAll()
     registeredMuteAccelerator = null
@@ -437,10 +516,7 @@ app.whenReady().then(() => {
 })
 
 app.on('will-quit', () => {
-  if (updateCheckTimer !== null) {
-    clearTimeout(updateCheckTimer)
-    updateCheckTimer = null
-  }
+  clearUpdateTimers()
   stopPttHook()
   globalShortcut.unregisterAll()
   registeredMuteAccelerator = null

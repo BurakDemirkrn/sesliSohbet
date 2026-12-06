@@ -26,6 +26,7 @@ import type {
   RoomConnectOptions,
   RoomOptions,
 } from 'livekit-client'
+import appLogo from './assets/icon.png'
 import ChatPanel from './components/ChatPanel'
 import CustomAudioRenderer from './components/CustomAudioRenderer'
 import ScreenPickerModal from './components/ScreenPickerModal'
@@ -711,6 +712,9 @@ interface AudioSettingsModalProps {
   soundEnabled: boolean
   onSoundEnabledChange: (enabled: boolean) => void
   appVersion: string
+  isCheckingForUpdates: boolean
+  updateCheckFeedback: string | null
+  onCheckForUpdates: () => void
 }
 
 function AudioSettingsModal({
@@ -734,6 +738,9 @@ function AudioSettingsModal({
   soundEnabled,
   onSoundEnabledChange,
   appVersion,
+  isCheckingForUpdates,
+  updateCheckFeedback,
+  onCheckForUpdates,
 }: AudioSettingsModalProps) {
   useEffect(() => {
     if (!isOpen) return
@@ -959,9 +966,30 @@ function AudioSettingsModal({
             </button>
           </div>
 
-          {appVersion && (
-            <div className="settings-version" aria-label="Uygulama sürümü">
-              Sürüm: v{appVersion}
+          {(appVersion || isElectron) && (
+            <div className="settings-version">
+              <div className="settings-version-row">
+                {appVersion && (
+                  <span aria-label="Uygulama sürümü">Sürüm: v{appVersion}</span>
+                )}
+                {isElectron && (
+                  <button
+                    type="button"
+                    className="btn-check-updates"
+                    onClick={onCheckForUpdates}
+                    disabled={isCheckingForUpdates}
+                  >
+                    {isCheckingForUpdates
+                      ? 'Kontrol ediliyor...'
+                      : 'Güncelleme Kontrol Et'}
+                  </button>
+                )}
+              </div>
+              {updateCheckFeedback && (
+                <span className="settings-update-feedback" role="status">
+                  {updateCheckFeedback}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -993,6 +1021,9 @@ interface VoiceRoomViewProps {
   isElectron: boolean
   pttStatus: PttStatus
   appVersion: string
+  isCheckingForUpdates: boolean
+  updateCheckFeedback: string | null
+  onCheckForUpdates: () => void
 }
 
 function VoiceRoomView({
@@ -1018,6 +1049,9 @@ function VoiceRoomView({
   isElectron,
   pttStatus,
   appVersion,
+  isCheckingForUpdates,
+  updateCheckFeedback,
+  onCheckForUpdates,
 }: VoiceRoomViewProps) {
   const room = useRoomContext()
   const participants = useParticipants()
@@ -2425,6 +2459,9 @@ function VoiceRoomView({
         soundEnabled={soundEnabled}
         onSoundEnabledChange={onSoundEnabledChange}
         appVersion={appVersion}
+        isCheckingForUpdates={isCheckingForUpdates}
+        updateCheckFeedback={updateCheckFeedback}
+        onCheckForUpdates={onCheckForUpdates}
       />
 
       <ScreenPickerModal
@@ -2472,9 +2509,16 @@ export default function App() {
   })
   const [appVersion, setAppVersion] = useState<string>('')
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
+  const [dismissedUpdateKey, setDismissedUpdateKey] = useState<string | null>(
+    null,
+  )
+  const [updateCheckFeedback, setUpdateCheckFeedback] = useState<string | null>(
+    null,
+  )
 
   const wakeTimerRef = useRef<number | null>(null)
   const manualLeaveRef = useRef(false)
+  const manualCheckPendingRef = useRef(false)
 
   useEffect(() => {
     const api = window.electronAPI
@@ -2516,6 +2560,26 @@ export default function App() {
       ? api.onUpdateStatus((status) => {
           if (!active || !status) return
           setUpdateStatus(status)
+          if (
+            status.status === 'available' ||
+            status.status === 'downloading' ||
+            status.status === 'downloaded'
+          ) {
+            manualCheckPendingRef.current = false
+            setUpdateCheckFeedback(null)
+          } else if (
+            manualCheckPendingRef.current &&
+            status.status === 'not-available'
+          ) {
+            manualCheckPendingRef.current = false
+            setUpdateCheckFeedback('Uygulama güncel.')
+          } else if (
+            manualCheckPendingRef.current &&
+            status.status === 'error'
+          ) {
+            manualCheckPendingRef.current = false
+            setUpdateCheckFeedback('Güncelleme kontrol edilemedi.')
+          }
         })
       : undefined
 
@@ -2523,6 +2587,32 @@ export default function App() {
       active = false
       unsubscribeUpdate?.()
     }
+  }, [])
+
+  const handleCheckForUpdates = useCallback(() => {
+    const api = window.electronAPI
+    if (!api?.checkForUpdates) return
+
+    setDismissedUpdateKey(null)
+    manualCheckPendingRef.current = true
+    setUpdateCheckFeedback('Kontrol ediliyor...')
+
+    void api
+      .checkForUpdates()
+      .then((result) => {
+        if (!result) return
+        if (result.status === 'dev') {
+          manualCheckPendingRef.current = false
+          setUpdateCheckFeedback('Geliştirme modunda devre dışı.')
+        } else if (result.status === 'downloaded') {
+          manualCheckPendingRef.current = false
+          setUpdateCheckFeedback(null)
+        }
+      })
+      .catch(() => {
+        manualCheckPendingRef.current = false
+        setUpdateCheckFeedback('Güncelleme kontrol edilemedi.')
+      })
   }, [])
 
   // Giriş ekranında PTT kancası ve global kısayolun kesinlikle kapalı olduğundan emin ol
@@ -2732,14 +2822,52 @@ export default function App() {
     }
   }
 
+  const availableKey =
+    updateStatus?.status === 'available'
+      ? (updateStatus.version ?? 'available')
+      : null
+
   const updateBanner =
-    updateStatus?.status === 'downloading' ? (
+    updateStatus?.status === 'available' &&
+    availableKey !== dismissedUpdateKey ? (
+      <div className="update-banner update-banner--available" role="status">
+        <span>
+          {updateStatus.version
+            ? `Yeni sürüm mevcut (v${updateStatus.version})`
+            : 'Yeni sürüm mevcut'}
+        </span>
+        <button
+          type="button"
+          className="btn-update-download"
+          onClick={() => window.electronAPI?.downloadUpdate()}
+        >
+          İndir
+        </button>
+        <button
+          type="button"
+          className="btn-update-dismiss"
+          onClick={() => setDismissedUpdateKey(availableKey)}
+          aria-label="Güncelleme bildirimini kapat"
+          title="Kapat"
+        >
+          ×
+        </button>
+      </div>
+    ) : updateStatus?.status === 'downloading' ? (
       <div
         className="update-banner update-banner--downloading"
         role="status"
       >
         <span className="update-spinner" aria-hidden="true" />
-        <span>Yeni sürüm indiriliyor... %{updateStatus.percent}</span>
+        <span>Güncelleme indiriliyor... %{updateStatus.percent}</span>
+        <div className="update-progress-track" aria-hidden="true">
+          <div
+            className="update-progress-fill"
+            style={{
+              width: `${Math.min(100, Math.max(0, updateStatus.percent))}%`,
+            }}
+          />
+        </div>
       </div>
     ) : updateStatus?.status === 'downloaded' ? (
       <div className="update-banner update-banner--downloaded" role="status">
@@ -2804,6 +2932,9 @@ export default function App() {
               isElectron={isElectron}
               pttStatus={pttStatus}
               appVersion={appVersion}
+              isCheckingForUpdates={updateStatus?.status === 'checking'}
+              updateCheckFeedback={updateCheckFeedback}
+              onCheckForUpdates={handleCheckForUpdates}
             />
           </LiveKitRoom>
         ) : (
@@ -2811,7 +2942,7 @@ export default function App() {
             <div className="login-card">
               <div className="login-header">
                 <img
-                  src="./icon.png"
+                  src={appLogo}
                   alt="Sesli Sohbet"
                   className="app-logo"
                 />

@@ -55,6 +55,7 @@ export interface ElectronAPI {
   selectScreenSource: (payload: SelectScreenSourcePayload) => Promise<boolean>
   getAppVersion: () => Promise<string>
   checkForUpdates: () => Promise<UpdateStatus>
+  downloadUpdate: () => void
   installUpdate: () => void
   onUpdateStatus: (cb: (status: UpdateStatus) => void) => () => void
 }

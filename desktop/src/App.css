@@ -34,9 +34,10 @@
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.update-banner--available,
 .update-banner--downloading {
   background-color: rgba(59, 130, 246, 0.14);
-  border-bottom-color: rgba(59, 130, 246, 0.3);
+  border-bottom-color: rgba(59, 130, 246, 0.32);
   color: #bfdbfe;
 }
 
@@ -54,6 +55,67 @@
   border-top-color: #93c5fd;
   flex-shrink: 0;
   animation: spin 0.75s linear infinite;
+}
+
+.update-progress-track {
+  width: 140px;
+  height: 5px;
+  border-radius: 999px;
+  background-color: rgba(191, 219, 254, 0.22);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: #60a5fa;
+  transition: width 0.2s ease;
+}
+
+.btn-update-download {
+  height: 26px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 7px;
+  background-color: var(--accent-primary);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  transition:
+    background-color 0.15s ease,
+    transform 0.1s ease;
+}
+
+.btn-update-download:hover {
+  background-color: var(--accent-primary-hover);
+}
+
+.btn-update-download:active {
+  transform: translateY(1px);
+}
+
+.btn-update-dismiss {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background-color: transparent;
+  color: #93c5fd;
+  font-size: 17px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.btn-update-dismiss:hover {
+  background-color: rgba(59, 130, 246, 0.22);
+  color: #eff6ff;
 }
 
 .btn-update-install {
@@ -129,10 +191,10 @@
 .app-logo {
   width: 64px;
   height: 64px;
+  object-fit: contain;
   border-radius: 14px;
-  object-fit: cover;
-  flex-shrink: 0;
   display: block;
+  flex-shrink: 0;
 }
 
 .login-title {
@@ -1312,14 +1374,48 @@
 }
 
 .settings-version {
-  padding-top: 10px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
-  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   font-size: 11.5px;
   color: var(--text-muted);
-  opacity: 0.85;
   user-select: none;
   letter-spacing: 0.02em;
+}
+
+.settings-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.btn-check-updates {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background-color: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.btn-check-updates:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.1);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.settings-update-feedback {
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 
 /* ---------------- Ekran Paylaşım Sahnesi ---------------- */

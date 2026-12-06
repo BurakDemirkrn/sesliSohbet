@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('screen:selectSource', payload),
   getAppVersion: () => ipcRenderer.invoke('update:getVersion'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  downloadUpdate: () => ipcRenderer.send('update:download'),
   installUpdate: () => ipcRenderer.send('update:install'),
   onUpdateStatus: (cb) => {
     const listener = (_event, status) => {
