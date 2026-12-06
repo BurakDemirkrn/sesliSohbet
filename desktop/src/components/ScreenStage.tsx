@@ -9,6 +9,25 @@ interface ScreenStageProps {
   audioVolume: number
   onAudioVolumeChange: (volume: number) => void
   onStopWatching: () => void
+  viewers?: string[]
+}
+
+function EyeIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  )
 }
 
 function VolumeOnIcon() {
@@ -113,18 +132,46 @@ export default function ScreenStage({
   audioVolume,
   onAudioVolumeChange,
   onStopWatching,
+  viewers = [],
 }: ScreenStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null)
   const previousVolumeRef = useRef(audioVolume > 0 ? audioVolume : 100)
-  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false)
+  const [isFallbackFullscreen, setIsFallbackFullscreen] = useState(false)
+
+  const isFullscreen = isNativeFullscreen || isFallbackFullscreen
 
   useEffect(() => {
     const handleFullscreenChange = () => {
-      setIsFullscreen(document.fullscreenElement === stageRef.current)
+      const active = document.fullscreenElement === stageRef.current
+      setIsNativeFullscreen(active)
+      if (active) {
+        setIsFallbackFullscreen(false)
+      }
     }
     document.addEventListener('fullscreenchange', handleFullscreenChange)
     return () => {
       document.removeEventListener('fullscreenchange', handleFullscreenChange)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!isFallbackFullscreen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsFallbackFullscreen(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [isFallbackFullscreen])
+
+  useEffect(() => {
+    const element = stageRef.current
+    return () => {
+      if (element && document.fullscreenElement === element) {
+        void document.exitFullscreen().catch(() => {})
+      }
     }
   }, [])
 
@@ -147,15 +194,39 @@ export default function ScreenStage({
   const handleToggleFullscreen = async () => {
     const element = stageRef.current
     if (!element) return
-    try {
-      if (document.fullscreenElement === element) {
+
+    if (document.fullscreenElement === element) {
+      try {
         await document.exitFullscreen()
-      } else {
-        await element.requestFullscreen()
+      } catch (err) {
+        console.warn('[screenStage] Tam ekrandan çıkılamadı:', err)
       }
-    } catch {
-      // Tam ekran geçişi engellendiyse sessizce geç
+      setIsFallbackFullscreen(false)
+      return
     }
+
+    if (isFallbackFullscreen) {
+      setIsFallbackFullscreen(false)
+      return
+    }
+
+    try {
+      await element.requestFullscreen()
+    } catch (err) {
+      console.warn(
+        '[screenStage] Native tam ekran açılamadı, pencere içi tam ekran kullanılıyor:',
+        err,
+      )
+      setIsFallbackFullscreen(true)
+    }
+  }
+
+  const handleStopClick = () => {
+    if (document.fullscreenElement === stageRef.current) {
+      void document.exitFullscreen().catch(() => {})
+    }
+    setIsFallbackFullscreen(false)
+    onStopWatching()
   }
 
   const sliderStyle = {
@@ -164,7 +235,7 @@ export default function ScreenStage({
 
   return (
     <section
-      className={`screen-stage${isFullscreen ? ' screen-stage--fullscreen' : ''}`}
+      className={`screen-stage${isFullscreen ? ' screen-stage--fullscreen' : ''}${isFallbackFullscreen ? ' screen-stage--fallback-fullscreen' : ''}`}
       ref={stageRef}
       aria-label={`${presenterName} ekran paylaşımı`}
     >
@@ -173,6 +244,22 @@ export default function ScreenStage({
           <span className="live-dot" aria-hidden="true" />
           <span className="screen-stage-title">
             {presenterName} ekran paylaşıyor
+          </span>
+          <span
+            className="stage-viewers-pill"
+            title={
+              viewers.length > 0
+                ? `İzleyenler: ${viewers.join(', ')}`
+                : 'Henüz izleyen yok'
+            }
+          >
+            <EyeIcon />
+            <span>{viewers.length}</span>
+            {viewers.length > 0 && (
+              <span className="stage-viewers-names">
+                ({viewers.join(', ')})
+              </span>
+            )}
           </span>
         </div>
 
@@ -224,7 +311,7 @@ export default function ScreenStage({
           <button
             type="button"
             className="btn-stage btn-stage--stop"
-            onClick={onStopWatching}
+            onClick={handleStopClick}
           >
             <CloseIcon />
             <span>İzlemeyi Bırak</span>
@@ -232,7 +319,10 @@ export default function ScreenStage({
         </div>
       </div>
 
-      <div className="screen-stage-viewport">
+      <div
+        className="screen-stage-viewport"
+        onDoubleClick={() => void handleToggleFullscreen()}
+      >
         {trackRef ? (
           <VideoTrack trackRef={trackRef} className="screen-stage-video" />
         ) : (

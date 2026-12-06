@@ -100,3 +100,52 @@ export function playChatPing(): void {
     // Ses çalınamazsa sessizce geç
   }
 }
+
+export function playUserJoin(): void {
+  try {
+    const ctx = getAudioContext()
+    if (!ctx) return
+    const now = ctx.currentTime
+    scheduleTone(ctx, now, 0.085, 440, 455, 0.07)
+    scheduleTone(ctx, now + 0.085, 0.095, 660, 680, 0.07)
+  } catch {
+    // Ses çalınamazsa sessizce geç
+  }
+}
+
+export function playUserLeave(): void {
+  try {
+    const ctx = getAudioContext()
+    if (!ctx) return
+    const now = ctx.currentTime
+    scheduleTone(ctx, now, 0.085, 520, 500, 0.07)
+    scheduleTone(ctx, now + 0.085, 0.095, 330, 310, 0.07)
+  } catch {
+    // Ses çalınamazsa sessizce geç
+  }
+}
+
+export function playStreamStart(): void {
+  try {
+    const ctx = getAudioContext()
+    if (!ctx) return
+    const now = ctx.currentTime
+    scheduleTone(ctx, now, 0.07, 523, 530, 0.07)
+    scheduleTone(ctx, now + 0.07, 0.07, 659, 668, 0.07)
+    scheduleTone(ctx, now + 0.14, 0.08, 784, 795, 0.07)
+  } catch {
+    // Ses çalınamazsa sessizce geç
+  }
+}
+
+export function playStreamStop(): void {
+  try {
+    const ctx = getAudioContext()
+    if (!ctx) return
+    const now = ctx.currentTime
+    scheduleTone(ctx, now, 0.075, 659, 645, 0.07)
+    scheduleTone(ctx, now + 0.075, 0.085, 440, 425, 0.07)
+  } catch {
+    // Ses çalınamazsa sessizce geç
+  }
+}

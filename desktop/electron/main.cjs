@@ -15,7 +15,14 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 autoUpdater.autoDownload = true
 autoUpdater.autoInstallOnAppQuit = true
 
-const ALLOWED_PERMISSIONS = new Set(['media', 'audioCapture', 'display-capture'])
+const ALLOWED_PERMISSIONS = new Set([
+  'media',
+  'audioCapture',
+  'display-capture',
+  'fullscreen',
+  'automatic-fullscreen',
+  'speaker-selection',
+])
 const DEFAULT_MUTE_ACCELERATOR = 'CommandOrControl+Shift+M'
 const PTT_KEY_NAMES = [
   'V',
@@ -313,8 +320,8 @@ function setupIpcHandlers() {
 
 function setupDisplayMediaHandler() {
   session.defaultSession.setDisplayMediaRequestHandler(
-    async (_request, callback) => {
-      const pending = pendingScreenShare
+    async (request, callback) => {
+      const pending = pendingScreenShare ? { ...pendingScreenShare } : null
       pendingScreenShare = null
 
       if (!pending || !pending.sourceId) {
@@ -322,20 +329,26 @@ function setupDisplayMediaHandler() {
         return
       }
 
+      const { sourceId, withAudio } = pending
+      const captureAudio = Boolean(
+        withAudio && request && request.audioRequested,
+      )
+
       try {
         const sources = await desktopCapturer.getSources({
           types: ['screen', 'window'],
         })
-        const selected = sources.find((source) => source.id === pending.sourceId)
+        const selected = sources.find((source) => source.id === sourceId)
         if (!selected) {
           callback({})
           return
         }
 
-        callback({
-          video: selected,
-          audio: pending.withAudio ? 'loopback' : undefined,
-        })
+        callback(
+          captureAudio
+            ? { video: selected, audio: 'loopback' }
+            : { video: selected },
+        )
       } catch {
         callback({})
       }
@@ -355,6 +368,7 @@ function createWindow() {
     minHeight: 540,
     backgroundColor: '#0f1117',
     autoHideMenuBar: true,
+    fullscreenable: true,
     title: 'Sesli Sohbet',
     icon: windowIconPath,
     webPreferences: {

@@ -18,6 +18,7 @@ import {
   Track,
 } from 'livekit-client'
 import type {
+  AudioCaptureOptions,
   LocalTrackPublication,
   Participant,
   RemoteParticipant,
@@ -37,6 +38,10 @@ import {
   playDeafenOn,
   playMicOff,
   playMicOn,
+  playStreamStart,
+  playStreamStop,
+  playUserJoin,
+  playUserLeave,
 } from './utils/sounds'
 import './App.css'
 
@@ -44,9 +49,20 @@ const API_URL = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
 const DEFAULT_ROOM = 'ana-oda'
 const GLOBAL_MUTE_ACCELERATOR = 'CommandOrControl+Shift+M'
 const PTT_RELEASE_DELAY_MS = 200
+const STREAM_VIEWERS_TOPIC = 'stream-viewers'
+const SCREEN_AUDIO_FALLBACK_WARNING =
+  'Windows sistem sesi bu ses aygıtıyla başlatılamadı (7.1 uzamsal ses, Bluetooth veya pasif çıkış cihazı kaynaklı olabilir). Ekran paylaşımı sessiz başlatıldı.'
+
+const ECHO_PROTECTED_SCREEN_AUDIO = {
+  echoCancellation: true,
+  noiseSuppression: false,
+  autoGainControl: false,
+  restrictOwnAudio: true,
+} as unknown as AudioCaptureOptions
 
 const STORAGE_KEYS = {
   username: 'ekip-ses:username',
+  roomPassword: 'sesli_sohbet_room_password',
   audioInputId: 'ekip-ses:audioInputId',
   audioOutputId: 'ekip-ses:audioOutputId',
   talkMode: 'ekip-ses:talkMode',
@@ -93,6 +109,10 @@ const CONNECT_OPTIONS: RoomConnectOptions = {
 
 type TalkMode = 'open' | 'ptt'
 
+type StreamViewerMessage =
+  | { type: 'watch'; targetIdentity: string | null }
+  | { type: 'sync-request' }
+
 interface SessionInfo {
   token: string
   url: string
@@ -125,8 +145,20 @@ function writeStorage(key: string, value: string): void {
   }
 }
 
+function removeStorage(key: string): void {
+  try {
+    localStorage.removeItem(key)
+  } catch {
+    // Depolama erişilemezse sessizce geç
+  }
+}
+
 function loadSavedUsername(): string {
   return readStorage(STORAGE_KEYS.username) ?? ''
+}
+
+function loadSavedPassword(): string {
+  return readStorage(STORAGE_KEYS.roomPassword) ?? ''
 }
 
 function loadSavedTalkMode(): TalkMode {
@@ -389,6 +421,42 @@ function VolumeOnIcon() {
   )
 }
 
+function EyeIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  )
+}
+
+function LockIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+    </svg>
+  )
+}
+
 function VolumeMutedIcon() {
   return (
     <svg
@@ -413,6 +481,7 @@ interface ParticipantCardProps {
   isLocal: boolean
   isLocalDeafened: boolean
   hasScreenShare: boolean
+  screenViewers: string[]
   isWatchingThis: boolean
   compact: boolean
   userVolume: number
@@ -428,6 +497,7 @@ function ParticipantCard({
   isLocal,
   isLocalDeafened,
   hasScreenShare,
+  screenViewers,
   isWatchingThis,
   compact,
   userVolume,
@@ -448,6 +518,10 @@ function ParticipantCard({
   const initials = getInitials(displayName)
   const isSpeakingActive = isSpeaking && !isMuted
   const showDeafened = isLocal && isLocalDeafened
+  const viewersTooltip =
+    screenViewers.length > 0
+      ? `İzleyenler: ${screenViewers.join(', ')}`
+      : 'Henüz izleyen yok'
 
   const remoteSliderStyle = {
     '--slider-fill': `${userVolume}%`,
@@ -461,10 +535,20 @@ function ParticipantCard({
     <article
       className={`participant-card${isSpeakingActive ? ' participant-card--speaking' : ''}${compact ? ' participant-card--compact' : ''}`}
     >
-      {hasScreenShare && !isLocal && (
-        <span className="live-badge" aria-label="Canlı ekran paylaşımı">
-          CANLI
-        </span>
+      {hasScreenShare && (
+        <div className="card-live-group">
+          <span
+            className="viewer-count-badge"
+            title={viewersTooltip}
+            aria-label={viewersTooltip}
+          >
+            <EyeIcon />
+            <span>{screenViewers.length}</span>
+          </span>
+          <span className="live-badge" aria-label="Canlı ekran paylaşımı">
+            CANLI
+          </span>
+        </div>
       )}
 
       <div
@@ -626,6 +710,7 @@ interface AudioSettingsModalProps {
   pttAvailable: boolean
   soundEnabled: boolean
   onSoundEnabledChange: (enabled: boolean) => void
+  appVersion: string
 }
 
 function AudioSettingsModal({
@@ -648,6 +733,7 @@ function AudioSettingsModal({
   pttAvailable,
   soundEnabled,
   onSoundEnabledChange,
+  appVersion,
 }: AudioSettingsModalProps) {
   useEffect(() => {
     if (!isOpen) return
@@ -872,6 +958,12 @@ function AudioSettingsModal({
               <span className="switch-thumb" />
             </button>
           </div>
+
+          {appVersion && (
+            <div className="settings-version" aria-label="Uygulama sürümü">
+              Sürüm: v{appVersion}
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -900,6 +992,7 @@ interface VoiceRoomViewProps {
   onScreenAudioVolumeChange: (volume: number) => void
   isElectron: boolean
   pttStatus: PttStatus
+  appVersion: string
 }
 
 function VoiceRoomView({
@@ -924,6 +1017,7 @@ function VoiceRoomView({
   onScreenAudioVolumeChange,
   isElectron,
   pttStatus,
+  appVersion,
 }: VoiceRoomViewProps) {
   const room = useRoomContext()
   const participants = useParticipants()
@@ -944,10 +1038,16 @@ function VoiceRoomView({
   const [isChatOpen, setIsChatOpen] = useState(false)
   const [unreadCount, setUnreadCount] = useState(0)
   const [watchingIdentity, setWatchingIdentity] = useState<string | null>(null)
+  const [viewersByWatcher, setViewersByWatcher] = useState<
+    Record<string, string>
+  >({})
   const [isTogglingMic, setIsTogglingMic] = useState(false)
   const [isTogglingScreen, setIsTogglingScreen] = useState(false)
   const [isPttActive, setIsPttActive] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [screenShareWarning, setScreenShareWarning] = useState<string | null>(
+    null,
+  )
 
   const handleDeviceError = useCallback((deviceError: Error) => {
     setActionError(
@@ -987,6 +1087,9 @@ function VoiceRoomView({
   const micProcessorRef = useRef<MicGainProcessor | null>(null)
   const attachedMicTrackRef = useRef<LocalAudioTrack | null>(null)
   const attachingMicTrackRef = useRef<LocalAudioTrack | null>(null)
+  const hasPlayedLocalJoinRef = useRef(false)
+  const hasSentInitialSyncRef = useRef(false)
+  const isLeavingRef = useRef(false)
 
   const isConnectedRef = useRef(isConnected)
   const isDeafenedRef = useRef(isDeafened)
@@ -1080,7 +1183,87 @@ function VoiceRoomView({
     [room],
   )
 
-  // Kota dostu abonelik: tüm uzak mikrofonlara otomatik abone ol, ekran paylaşımlarına yalnızca izleniyorsa abone ol
+  const removeStreamerViewers = useCallback((streamerIdentity: string) => {
+    setViewersByWatcher((prev) => {
+      let changed = false
+      const next: Record<string, string> = {}
+      for (const [watcherId, targetId] of Object.entries(prev)) {
+        if (targetId === streamerIdentity) {
+          changed = true
+        } else {
+          next[watcherId] = targetId
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [])
+
+  const removeParticipantFromViewers = useCallback(
+    (participantIdentity: string) => {
+      setViewersByWatcher((prev) => {
+        let changed = false
+        const next: Record<string, string> = {}
+        for (const [watcherId, targetId] of Object.entries(prev)) {
+          if (
+            watcherId === participantIdentity ||
+            targetId === participantIdentity
+          ) {
+            changed = true
+          } else {
+            next[watcherId] = targetId
+          }
+        }
+        return changed ? next : prev
+      })
+    },
+    [],
+  )
+
+  const broadcastWatchState = useCallback(
+    (targetIdentity: string | null) => {
+      const localId = room.localParticipant.identity
+      if (localId) {
+        setViewersByWatcher((prev) => {
+          if (targetIdentity) {
+            if (prev[localId] === targetIdentity) return prev
+            return { ...prev, [localId]: targetIdentity }
+          }
+          if (!(localId in prev)) return prev
+          const next = { ...prev }
+          delete next[localId]
+          return next
+        })
+      }
+
+      if (room.state !== ConnectionState.Connected) return
+
+      const payload = new TextEncoder().encode(
+        JSON.stringify({ type: 'watch', targetIdentity }),
+      )
+      void room.localParticipant
+        .publishData(payload, {
+          reliable: true,
+          topic: STREAM_VIEWERS_TOPIC,
+        })
+        .catch(() => {})
+    },
+    [room],
+  )
+
+  const sendViewerSyncRequest = useCallback(() => {
+    if (room.state !== ConnectionState.Connected) return
+    const payload = new TextEncoder().encode(
+      JSON.stringify({ type: 'sync-request' }),
+    )
+    void room.localParticipant
+      .publishData(payload, {
+        reliable: true,
+        topic: STREAM_VIEWERS_TOPIC,
+      })
+      .catch(() => {})
+  }, [room])
+
+  // Kota dostu abonelik, giriş/çıkış + ekran yayını bildirim sesleri ve anlık izleyici takibi
   useEffect(() => {
     const syncSubscriptions = () => {
       for (const remote of room.remoteParticipants.values()) {
@@ -1106,9 +1289,21 @@ function VoiceRoomView({
         publication.setSubscribed(true)
         return
       }
+      if (publication.source === Track.Source.ScreenShare) {
+        if (participant.identity === watchingIdentityRef.current) {
+          publication.setSubscribed(true)
+        }
+        if (
+          !participant.isLocal &&
+          !isLeavingRef.current &&
+          !isDeafenedRef.current
+        ) {
+          playCue(playStreamStart)
+        }
+        return
+      }
       if (
-        (publication.source === Track.Source.ScreenShare ||
-          publication.source === Track.Source.ScreenShareAudio) &&
+        publication.source === Track.Source.ScreenShareAudio &&
         participant.identity === watchingIdentityRef.current
       ) {
         publication.setSubscribed(true)
@@ -1119,19 +1314,60 @@ function VoiceRoomView({
       publication: RemoteTrackPublication,
       participant: RemoteParticipant,
     ) => {
+      if (publication.source === Track.Source.ScreenShare) {
+        removeStreamerViewers(participant.identity)
+        if (participant.identity === watchingIdentityRef.current) {
+          watchingIdentityRef.current = null
+          setWatchingIdentity(null)
+        }
+        if (
+          !participant.isLocal &&
+          !isLeavingRef.current &&
+          !isDeafenedRef.current
+        ) {
+          playCue(playStreamStop)
+        }
+      }
+    }
+
+    const handleConnected = () => {
+      syncSubscriptions()
+      if (!hasPlayedLocalJoinRef.current) {
+        hasPlayedLocalJoinRef.current = true
+        playCue(playUserJoin)
+      }
+      if (!hasSentInitialSyncRef.current) {
+        hasSentInitialSyncRef.current = true
+        sendViewerSyncRequest()
+      }
+    }
+
+    const handleParticipantConnected = (participant: RemoteParticipant) => {
       if (
-        publication.source === Track.Source.ScreenShare &&
-        participant.identity === watchingIdentityRef.current
+        !participant.isLocal &&
+        hasPlayedLocalJoinRef.current &&
+        !isLeavingRef.current &&
+        !isDeafenedRef.current
       ) {
-        watchingIdentityRef.current = null
-        setWatchingIdentity(null)
+        playCue(playUserJoin)
+      }
+      if (!participant.isLocal && !isLeavingRef.current) {
+        sendViewerSyncRequest()
       }
     }
 
     const handleParticipantDisconnected = (participant: RemoteParticipant) => {
+      removeParticipantFromViewers(participant.identity)
       if (participant.identity === watchingIdentityRef.current) {
         watchingIdentityRef.current = null
         setWatchingIdentity(null)
+      }
+      if (
+        !participant.isLocal &&
+        !isLeavingRef.current &&
+        !isDeafenedRef.current
+      ) {
+        playCue(playUserLeave)
       }
     }
 
@@ -1141,6 +1377,10 @@ function VoiceRoomView({
         publication.track instanceof LocalAudioTrack
       ) {
         void attachMicGainProcessor(publication.track)
+        return
+      }
+      if (publication.source === Track.Source.ScreenShare) {
+        playCue(playStreamStart)
       }
     }
 
@@ -1154,28 +1394,96 @@ function VoiceRoomView({
         attachedMicTrackRef.current = null
         micProcessorRef.current = null
       }
+      if (publication.source === Track.Source.ScreenShare) {
+        setScreenShareWarning(null)
+        removeStreamerViewers(room.localParticipant.identity)
+        if (!isLeavingRef.current) {
+          playCue(playStreamStop)
+        }
+      }
+    }
+
+    const handleDataReceived = (
+      payload: Uint8Array,
+      participant?: RemoteParticipant,
+      _kind?: unknown,
+      topic?: string,
+    ) => {
+      if (topic !== STREAM_VIEWERS_TOPIC) return
+
+      let parsed: StreamViewerMessage | null = null
+      try {
+        const text = new TextDecoder().decode(payload)
+        parsed = JSON.parse(text) as StreamViewerMessage
+      } catch {
+        return
+      }
+
+      if (!parsed || typeof parsed !== 'object') return
+
+      if (parsed.type === 'watch') {
+        const senderIdentity = participant?.identity
+        if (!senderIdentity) return
+        const target =
+          typeof parsed.targetIdentity === 'string' && parsed.targetIdentity
+            ? parsed.targetIdentity
+            : null
+        setViewersByWatcher((prev) => {
+          if (target) {
+            if (prev[senderIdentity] === target) return prev
+            return { ...prev, [senderIdentity]: target }
+          }
+          if (!(senderIdentity in prev)) return prev
+          const next = { ...prev }
+          delete next[senderIdentity]
+          return next
+        })
+        return
+      }
+
+      if (parsed.type === 'sync-request') {
+        const currentTarget = watchingIdentityRef.current
+        if (currentTarget) {
+          broadcastWatchState(currentTarget)
+        }
+      }
     }
 
     if (isConnected) {
-      syncSubscriptions()
+      handleConnected()
     }
 
+    room.on(RoomEvent.Connected, handleConnected)
+    room.on(RoomEvent.ParticipantConnected, handleParticipantConnected)
     room.on(RoomEvent.TrackPublished, handleTrackPublished)
     room.on(RoomEvent.TrackUnpublished, handleTrackUnpublished)
     room.on(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected)
     room.on(RoomEvent.LocalTrackPublished, handleLocalTrackPublished)
     room.on(RoomEvent.LocalTrackUnpublished, handleLocalTrackUnpublished)
+    room.on(RoomEvent.DataReceived, handleDataReceived)
     room.on(RoomEvent.Reconnected, syncSubscriptions)
 
     return () => {
+      room.off(RoomEvent.Connected, handleConnected)
+      room.off(RoomEvent.ParticipantConnected, handleParticipantConnected)
       room.off(RoomEvent.TrackPublished, handleTrackPublished)
       room.off(RoomEvent.TrackUnpublished, handleTrackUnpublished)
       room.off(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected)
       room.off(RoomEvent.LocalTrackPublished, handleLocalTrackPublished)
       room.off(RoomEvent.LocalTrackUnpublished, handleLocalTrackUnpublished)
+      room.off(RoomEvent.DataReceived, handleDataReceived)
       room.off(RoomEvent.Reconnected, syncSubscriptions)
     }
-  }, [room, isConnected, attachMicGainProcessor])
+  }, [
+    room,
+    isConnected,
+    attachMicGainProcessor,
+    broadcastWatchState,
+    playCue,
+    removeParticipantFromViewers,
+    removeStreamerViewers,
+    sendViewerSyncRequest,
+  ])
 
   const remoteScreenTracks = useMemo(
     () => allScreenShareTracks.filter((trackRef) => !trackRef.participant.isLocal),
@@ -1221,6 +1529,7 @@ function VoiceRoomView({
         setParticipantScreenSubscription(identity, false)
         watchingIdentityRef.current = null
         setWatchingIdentity(null)
+        broadcastWatchState(null)
         return
       }
       if (previous) {
@@ -1229,8 +1538,9 @@ function VoiceRoomView({
       watchingIdentityRef.current = identity
       setWatchingIdentity(identity)
       setParticipantScreenSubscription(identity, true)
+      broadcastWatchState(identity)
     },
-    [setParticipantScreenSubscription],
+    [broadcastWatchState, setParticipantScreenSubscription],
   )
 
   const handleStopWatching = useCallback(() => {
@@ -1240,7 +1550,8 @@ function VoiceRoomView({
     }
     watchingIdentityRef.current = null
     setWatchingIdentity(null)
-  }, [setParticipantScreenSubscription])
+    broadcastWatchState(null)
+  }, [broadcastWatchState, setParticipantScreenSubscription])
 
   // Odaya bağlandığında kayıtlı mikrofon cihazını uygula
   useEffect(() => {
@@ -1397,6 +1708,7 @@ function VoiceRoomView({
     if (isTogglingScreen) return
     setIsTogglingScreen(true)
     setActionError(null)
+    setScreenShareWarning(null)
     onClearNotice()
     try {
       await localParticipant.setScreenShareEnabled(false)
@@ -1414,6 +1726,7 @@ function VoiceRoomView({
   const handleScreenShareClick = useCallback(async () => {
     if (!isConnectedRef.current || isTogglingScreen) return
     setActionError(null)
+    setScreenShareWarning(null)
     onClearNotice()
 
     if (isScreenShareEnabled) {
@@ -1426,33 +1739,60 @@ function VoiceRoomView({
       return
     }
 
+    const baseCapture = {
+      resolution: { width: 1920, height: 1080, frameRate: 30 },
+      contentHint: 'motion' as const,
+    }
+    const publishOptions = {
+      videoCodec: 'h264' as const,
+      simulcast: false,
+      degradationPreference: 'maintain-resolution' as const,
+      screenShareEncoding: { maxBitrate: 4_000_000, maxFramerate: 30 },
+    }
+    const isCancel = (err: unknown) =>
+      err instanceof Error &&
+      (err.name === 'NotAllowedError' || err.name === 'AbortError')
+
     setIsTogglingScreen(true)
     try {
+      try {
+        await localParticipant.setScreenShareEnabled(
+          true,
+          { ...baseCapture, audio: ECHO_PROTECTED_SCREEN_AUDIO },
+          publishOptions,
+        )
+        return
+      } catch (stage1Err) {
+        if (isCancel(stage1Err)) return
+        console.warn(
+          '[screenShare] Yankı korumalı sistem sesi başlatılamadı, sade ses deneniyor:',
+          stage1Err,
+        )
+      }
+
+      try {
+        await localParticipant.setScreenShareEnabled(
+          true,
+          { ...baseCapture, audio: true },
+          publishOptions,
+        )
+        return
+      } catch (stage2Err) {
+        if (isCancel(stage2Err)) return
+        console.warn(
+          '[screenShare] Sade sistem sesi başlatılamadı, sessiz yayın deneniyor:',
+          stage2Err,
+        )
+      }
+
       await localParticipant.setScreenShareEnabled(
         true,
-        {
-          resolution: { width: 1920, height: 1080, frameRate: 30 },
-          contentHint: 'motion',
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-          },
-        },
-        {
-          videoCodec: 'h264',
-          simulcast: false,
-          degradationPreference: 'maintain-resolution',
-          screenShareEncoding: { maxBitrate: 4_000_000, maxFramerate: 30 },
-        },
+        { ...baseCapture, audio: false },
+        publishOptions,
       )
+      setScreenShareWarning(SCREEN_AUDIO_FALLBACK_WARNING)
     } catch (err) {
-      if (
-        err instanceof Error &&
-        (err.name === 'NotAllowedError' || err.name === 'AbortError')
-      ) {
-        return
-      }
+      if (isCancel(err)) return
       setActionError(
         err instanceof Error && err.message
           ? err.message
@@ -1483,36 +1823,104 @@ function VoiceRoomView({
       const api = window.electronAPI
       if (!api?.selectScreenSource || !isConnectedRef.current) return
 
+      const baseCapture = {
+        resolution: { width, height, frameRate: fps },
+        contentHint,
+      }
+      const publishOptions = {
+        videoCodec: 'h264' as const,
+        simulcast: false,
+        degradationPreference: 'maintain-resolution' as const,
+        screenShareEncoding: { maxBitrate, maxFramerate: fps },
+      }
+
       setIsTogglingScreen(true)
       setActionError(null)
+      setScreenShareWarning(null)
       onClearNotice()
       try {
-        const selected = await api.selectScreenSource({ sourceId, withAudio })
-        if (!selected) {
+        if (!withAudio) {
+          const selected = await api.selectScreenSource({
+            sourceId,
+            withAudio: false,
+          })
+          if (!selected) {
+            setActionError('Seçilen ekran kaynağı hazırlanamadı.')
+            return
+          }
+
+          await localParticipant.setScreenShareEnabled(
+            true,
+            { ...baseCapture, audio: false },
+            publishOptions,
+          )
+          return
+        }
+
+        // 1. Deneme: Yankı korumalı sistem sesi (restrictOwnAudio + echoCancellation)
+        const selectedStage1 = await api.selectScreenSource({
+          sourceId,
+          withAudio: true,
+        })
+        if (!selectedStage1) {
+          setActionError('Seçilen ekran kaynağı hazırlanamadı.')
+          return
+        }
+
+        try {
+          await localParticipant.setScreenShareEnabled(
+            true,
+            { ...baseCapture, audio: ECHO_PROTECTED_SCREEN_AUDIO },
+            publishOptions,
+          )
+          return
+        } catch (stage1Err) {
+          console.warn(
+            '[screenShare] 1. deneme (yankı korumalı sistem sesi) başarısız, sade sistem sesi deneniyor:',
+            stage1Err,
+          )
+        }
+
+        // 2. Deneme: Sade sistem sesi (audio: true)
+        const selectedStage2 = await api.selectScreenSource({
+          sourceId,
+          withAudio: true,
+        })
+        if (!selectedStage2) {
+          setActionError('Seçilen ekran kaynağı hazırlanamadı.')
+          return
+        }
+
+        try {
+          await localParticipant.setScreenShareEnabled(
+            true,
+            { ...baseCapture, audio: true },
+            publishOptions,
+          )
+          return
+        } catch (stage2Err) {
+          console.warn(
+            '[screenShare] 2. deneme (sade sistem sesi) başarısız, sessiz yayın deneniyor:',
+            stage2Err,
+          )
+        }
+
+        // 3. Deneme: Sessiz yayın fallback (audio: false)
+        const selectedStage3 = await api.selectScreenSource({
+          sourceId,
+          withAudio: false,
+        })
+        if (!selectedStage3) {
           setActionError('Seçilen ekran kaynağı hazırlanamadı.')
           return
         }
 
         await localParticipant.setScreenShareEnabled(
           true,
-          {
-            resolution: { width, height, frameRate: fps },
-            contentHint,
-            audio: withAudio
-              ? {
-                  echoCancellation: false,
-                  noiseSuppression: false,
-                  autoGainControl: false,
-                }
-              : false,
-          },
-          {
-            videoCodec: 'h264',
-            simulcast: false,
-            degradationPreference: 'maintain-resolution',
-            screenShareEncoding: { maxBitrate, maxFramerate: fps },
-          },
+          { ...baseCapture, audio: false },
+          publishOptions,
         )
+        setScreenShareWarning(SCREEN_AUDIO_FALLBACK_WARNING)
       } catch (err) {
         if (
           err instanceof Error &&
@@ -1657,6 +2065,11 @@ function VoiceRoomView({
   }, [clearPttReleaseTimer])
 
   const handleLeaveClick = () => {
+    isLeavingRef.current = true
+    if (watchingIdentityRef.current !== null) {
+      broadcastWatchState(null)
+    }
+    playCue(playUserLeave)
     clearPttReleaseTimer()
     setIsPttActive(false)
     const api = window.electronAPI
@@ -1679,6 +2092,51 @@ function VoiceRoomView({
       return nameA.localeCompare(nameB, 'tr-TR')
     })
   }, [participants])
+
+  const participantLabelMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const participant of participants) {
+      map.set(
+        participant.identity,
+        participant.isLocal
+          ? 'Sen'
+          : participant.name?.trim() || participant.identity,
+      )
+    }
+    return map
+  }, [participants])
+
+  const getViewersForStreamer = useCallback(
+    (streamerIdentity: string): string[] => {
+      const names: string[] = []
+      for (const [watcherId, targetId] of Object.entries(viewersByWatcher)) {
+        if (targetId !== streamerIdentity) continue
+        const label = participantLabelMap.get(watcherId)
+        if (label) {
+          names.push(label)
+        }
+      }
+      return names.sort((a, b) => {
+        if (a === 'Sen') return -1
+        if (b === 'Sen') return 1
+        return a.localeCompare(b, 'tr-TR')
+      })
+    },
+    [participantLabelMap, viewersByWatcher],
+  )
+
+  const localStreamViewers = useMemo(
+    () =>
+      isScreenShareEnabled
+        ? getViewersForStreamer(localParticipant.identity)
+        : [],
+    [getViewersForStreamer, isScreenShareEnabled, localParticipant.identity],
+  )
+
+  const watchedStreamViewers = useMemo(
+    () => (watchingIdentity ? getViewersForStreamer(watchingIdentity) : []),
+    [getViewersForStreamer, watchingIdentity],
+  )
 
   const connectionLabel =
     connectionState === ConnectionState.Reconnecting ||
@@ -1739,6 +2197,14 @@ function VoiceRoomView({
           <div className="sharing-banner-left">
             <span className="live-dot" aria-hidden="true" />
             <span>Ekranını paylaşıyorsun</span>
+            <span
+              className={`sharing-viewers-badge${localStreamViewers.length === 0 ? ' sharing-viewers-badge--empty' : ''}`}
+            >
+              <EyeIcon />
+              {localStreamViewers.length > 0
+                ? `İzleyenler (${localStreamViewers.length}): ${localStreamViewers.join(', ')}`
+                : 'Henüz izleyen yok'}
+            </span>
           </div>
           <button
             type="button"
@@ -1747,6 +2213,21 @@ function VoiceRoomView({
             disabled={isTogglingScreen}
           >
             Durdur
+          </button>
+        </div>
+      )}
+
+      {isScreenShareEnabled && screenShareWarning && (
+        <div className="screen-warning-banner" role="alert">
+          <span>{screenShareWarning}</span>
+          <button
+            type="button"
+            className="btn-warning-close"
+            onClick={() => setScreenShareWarning(null)}
+            aria-label="Uyarıyı kapat"
+            title="Kapat"
+          >
+            ×
           </button>
         </div>
       )}
@@ -1768,6 +2249,7 @@ function VoiceRoomView({
               audioVolume={screenAudioVolume}
               onAudioVolumeChange={onScreenAudioVolumeChange}
               onStopWatching={handleStopWatching}
+              viewers={watchedStreamViewers}
             />
           )}
 
@@ -1785,15 +2267,20 @@ function VoiceRoomView({
               {sortedParticipants.map((participant) => {
                 const volumeKey = getParticipantVolumeKey(participant)
                 const userVolume = participantVolumes[volumeKey] ?? 100
+                const participantHasScreen = participant.isLocal
+                  ? isScreenShareEnabled
+                  : remoteSharerIdentities.has(participant.identity)
+                const participantViewers = participantHasScreen
+                  ? getViewersForStreamer(participant.identity)
+                  : []
                 return (
                   <ParticipantCard
                     key={participant.identity}
                     participant={participant}
                     isLocal={participant.isLocal}
                     isLocalDeafened={isDeafened}
-                    hasScreenShare={remoteSharerIdentities.has(
-                      participant.identity,
-                    )}
+                    hasScreenShare={participantHasScreen}
+                    screenViewers={participantViewers}
                     isWatchingThis={watchingIdentity === participant.identity}
                     compact={isWatchingStream}
                     userVolume={userVolume}
@@ -1937,6 +2424,7 @@ function VoiceRoomView({
         pttAvailable={pttStatus.available}
         soundEnabled={soundEnabled}
         onSoundEnabledChange={onSoundEnabledChange}
+        appVersion={appVersion}
       />
 
       <ScreenPickerModal
@@ -1950,7 +2438,10 @@ function VoiceRoomView({
 
 export default function App() {
   const [username, setUsername] = useState<string>(loadSavedUsername)
-  const [password, setPassword] = useState('')
+  const [password, setPassword] = useState<string>(loadSavedPassword)
+  const [hasSavedPassword, setHasSavedPassword] = useState<boolean>(() =>
+    Boolean(loadSavedPassword()),
+  )
   const [room, setRoom] = useState(DEFAULT_ROOM)
   const [isLoading, setIsLoading] = useState(false)
   const [isWakingUp, setIsWakingUp] = useState(false)
@@ -2144,6 +2635,13 @@ export default function App() {
     setRoomNotice(null)
   }, [])
 
+  const handleResetSavedPassword = useCallback(() => {
+    removeStorage(STORAGE_KEYS.roomPassword)
+    setPassword('')
+    setHasSavedPassword(false)
+    setError(null)
+  }, [])
+
   const handleConnect = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (isLoading) return
@@ -2190,6 +2688,13 @@ export default function App() {
         | null
 
       if (!response.ok) {
+        if (response.status === 401) {
+          removeStorage(STORAGE_KEYS.roomPassword)
+          setPassword('')
+          setHasSavedPassword(false)
+          setError('Oda şifresi değişmiş veya hatalı, lütfen yeniden gir.')
+          return
+        }
         const message =
           typeof data?.detail === 'string' && data.detail.trim()
             ? data.detail
@@ -2203,6 +2708,8 @@ export default function App() {
         return
       }
 
+      writeStorage(STORAGE_KEYS.roomPassword, password)
+      setHasSavedPassword(true)
       manualLeaveRef.current = false
       setSession({
         token: data.token,
@@ -2296,6 +2803,7 @@ export default function App() {
               onScreenAudioVolumeChange={handleScreenAudioVolumeChange}
               isElectron={isElectron}
               pttStatus={pttStatus}
+              appVersion={appVersion}
             />
           </LiveKitRoom>
         ) : (
@@ -2329,16 +2837,38 @@ export default function App() {
                 </div>
 
                 <div className="form-field">
-                  <label htmlFor="password">Oda Şifresi</label>
-                  <input
-                    id="password"
-                    type="password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    placeholder="Ortak oda şifresi"
-                    autoComplete="current-password"
-                    disabled={isLoading}
-                  />
+                  {hasSavedPassword ? (
+                    <>
+                      <span className="field-label">Oda Şifresi</span>
+                      <div className="saved-password-box">
+                        <div className="saved-password-info">
+                          <LockIcon />
+                          <span>Oda şifresi kayıtlı</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-change-password"
+                          onClick={handleResetSavedPassword}
+                          disabled={isLoading}
+                        >
+                          Değiştir
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <label htmlFor="password">Oda Şifresi</label>
+                      <input
+                        id="password"
+                        type="password"
+                        value={password}
+                        onChange={(event) => setPassword(event.target.value)}
+                        placeholder="Ortak oda şifresi"
+                        autoComplete="current-password"
+                        disabled={isLoading}
+                      />
+                    </>
+                  )}
                 </div>
 
                 <div className="form-field">

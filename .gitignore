@@ -13,6 +13,7 @@ node_modules/
 dist/
 dist-electron/
 release/
+desktop/release/
 out/
 npm-debug.log*
 yarn-debug.log*
