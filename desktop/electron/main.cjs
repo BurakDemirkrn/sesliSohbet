@@ -45,15 +45,25 @@ let pttKeyName = 'V'
 let pttKeyPressed = false
 
 let mainWindow = null
+let tray = null
 let registeredMuteAccelerator = null
 let pendingScreenShare = null
 
+let isAppQuitting = false
+let isRendererReady = false
 let isCheckingUpdate = false
 let isDownloadingUpdate = false
 let isUpdateDownloaded = false
+let hasStartedInitialCheck = false
+let hasRetriedInitialCheck = false
+let isCurrentCheckInitial = false
+
+let currentUpdateState = { status: 'idle' }
 let updateCheckInterval = null
+let startupRetryTimeout = null
 
 const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1000
+const STARTUP_RETRY_DELAY_MS = 5 * 1000
 
 function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -65,49 +75,120 @@ function sendUpdateStatus(payload) {
   sendToRenderer('update:status', payload)
 }
 
+function setUpdateState(nextState) {
+  currentUpdateState = nextState
+  if (isRendererReady) {
+    sendUpdateStatus(nextState)
+  }
+}
+
+function clearStartupRetryTimer() {
+  if (startupRetryTimeout !== null) {
+    clearTimeout(startupRetryTimeout)
+    startupRetryTimeout = null
+  }
+}
+
 function clearUpdateTimers() {
+  clearStartupRetryTimer()
   if (updateCheckInterval !== null) {
     clearInterval(updateCheckInterval)
     updateCheckInterval = null
   }
 }
 
-function safeCheckForUpdates() {
-  if (!app.isPackaged) return false
+function startPeriodicUpdateChecks() {
+  if (!app.isPackaged || isAppQuitting) return
+  if (updateCheckInterval !== null) return
+
+  updateCheckInterval = setInterval(() => {
+    if (isAppQuitting) {
+      clearUpdateTimers()
+      return
+    }
+    safeCheckForUpdates({ isInitial: false })
+  }, UPDATE_CHECK_INTERVAL_MS)
+
+  if (typeof updateCheckInterval.unref === 'function') {
+    updateCheckInterval.unref()
+  }
+}
+
+function scheduleStartupRetryIfNeeded() {
+  if (
+    isAppQuitting ||
+    !app.isPackaged ||
+    !isCurrentCheckInitial ||
+    hasRetriedInitialCheck ||
+    isDownloadingUpdate ||
+    isUpdateDownloaded
+  ) {
+    return
+  }
+
+  isCurrentCheckInitial = false
+  hasRetriedInitialCheck = true
+  clearStartupRetryTimer()
+
+  startupRetryTimeout = setTimeout(() => {
+    startupRetryTimeout = null
+    if (isAppQuitting || !app.isPackaged) return
+    safeCheckForUpdates({ isInitial: false })
+  }, STARTUP_RETRY_DELAY_MS)
+
+  if (typeof startupRetryTimeout.unref === 'function') {
+    startupRetryTimeout.unref()
+  }
+}
+
+function safeCheckForUpdates({ isInitial = false } = {}) {
+  if (!app.isPackaged || isAppQuitting) return false
   if (isCheckingUpdate || isDownloadingUpdate || isUpdateDownloaded) {
     return false
   }
 
   isCheckingUpdate = true
+  isCurrentCheckInitial = Boolean(isInitial)
 
   autoUpdater.checkForUpdates().catch((err) => {
+    const wasInitial = isCurrentCheckInitial
     isCheckingUpdate = false
     console.error('[autoUpdater]', err)
-    sendUpdateStatus({
-      status: 'error',
-      message: (err && err.message) || 'Güncelleme hatası',
-    })
+    if (currentUpdateState.status !== 'error') {
+      setUpdateState({
+        status: 'error',
+        message: (err && err.message) || 'Güncelleme hatası',
+      })
+    }
+    if (wasInitial) {
+      scheduleStartupRetryIfNeeded()
+    }
   })
   return true
 }
 
 function setupAutoUpdater() {
   autoUpdater.on('checking-for-update', () => {
-    sendUpdateStatus({ status: 'checking' })
+    setUpdateState({ status: 'checking' })
   })
 
   autoUpdater.on('update-available', (info) => {
     isCheckingUpdate = false
+    isCurrentCheckInitial = false
     isDownloadingUpdate = true
-    sendUpdateStatus({
+    clearStartupRetryTimer()
+    setUpdateState({
       status: 'available',
       version: info && info.version ? info.version : undefined,
+      percent: 0,
     })
   })
 
   autoUpdater.on('update-not-available', () => {
     isCheckingUpdate = false
-    sendUpdateStatus({ status: 'not-available' })
+    isCurrentCheckInitial = false
+    clearStartupRetryTimer()
+    setUpdateState({ status: 'not-available' })
   })
 
   autoUpdater.on('download-progress', (progress) => {
@@ -115,26 +196,39 @@ function setupAutoUpdater() {
       progress && typeof progress.percent === 'number'
         ? Math.round(progress.percent)
         : 0
-    sendUpdateStatus({ status: 'downloading', percent })
+    setUpdateState({
+      status: 'downloading',
+      version: currentUpdateState.version,
+      percent,
+    })
   })
 
   autoUpdater.on('update-downloaded', (info) => {
+    isCheckingUpdate = false
+    isCurrentCheckInitial = false
     isDownloadingUpdate = false
     isUpdateDownloaded = true
-    sendUpdateStatus({
+    clearStartupRetryTimer()
+    setUpdateState({
       status: 'downloaded',
-      version: info && info.version ? info.version : undefined,
+      version:
+        (info && info.version) || currentUpdateState.version || undefined,
+      percent: 100,
     })
   })
 
   autoUpdater.on('error', (err) => {
+    const wasInitial = isCurrentCheckInitial
     isCheckingUpdate = false
     isDownloadingUpdate = false
     console.error('[autoUpdater]', err)
-    sendUpdateStatus({
+    setUpdateState({
       status: 'error',
       message: (err && err.message) || 'Güncelleme hatası',
     })
+    if (wasInitial) {
+      scheduleStartupRetryIfNeeded()
+    }
   })
 }
 
@@ -213,7 +307,7 @@ function ensureUiohookLoaded() {
   }
 }
 
-function stopPttHook() {
+function stopPttHook({ destroyListeners = false } = {}) {
   pttEnabled = false
 
   if (pttKeyPressed) {
@@ -228,6 +322,37 @@ function stopPttHook() {
       // Hook kapatma hatalarını yoksay
     }
     hookRunning = false
+  }
+
+  if (destroyListeners && hookListenersAttached && uiohookMod) {
+    try {
+      uiohookMod.uIOhook.removeAllListeners()
+    } catch {
+      // Dinleyici temizleme hatalarını yoksay
+    }
+    hookListenersAttached = false
+  }
+}
+
+function cleanupResources({ destroyHookListeners = false } = {}) {
+  clearUpdateTimers()
+  stopPttHook({ destroyListeners: destroyHookListeners })
+  try {
+    globalShortcut.unregisterAll()
+  } catch {
+    // Kısayol temizleme hatalarını yoksay
+  }
+  registeredMuteAccelerator = null
+  pendingScreenShare = null
+  if (tray) {
+    try {
+      if (!tray.isDestroyed()) {
+        tray.destroy()
+      }
+    } catch {
+      // Tray temizleme hatalarını yoksay
+    }
+    tray = null
   }
 }
 
@@ -244,28 +369,58 @@ function unregisterMuteShortcut() {
 function setupIpcHandlers() {
   ipcMain.handle('update:getVersion', () => app.getVersion())
 
+  ipcMain.on('renderer-ready', () => {
+    isRendererReady = true
+    if (!app.isPackaged || isAppQuitting) return
+
+    startPeriodicUpdateChecks()
+
+    const hasCapturedOrActiveUpdate =
+      currentUpdateState.status === 'available' ||
+      currentUpdateState.status === 'downloading' ||
+      currentUpdateState.status === 'downloaded' ||
+      currentUpdateState.status === 'checking'
+
+    if (hasCapturedOrActiveUpdate) {
+      sendUpdateStatus(currentUpdateState)
+      return
+    }
+
+    if (!hasStartedInitialCheck) {
+      hasStartedInitialCheck = true
+      safeCheckForUpdates({ isInitial: true })
+    }
+  })
+
   ipcMain.handle('update:check', () => {
     if (!app.isPackaged) {
       return { status: 'dev' }
     }
     if (isUpdateDownloaded) {
-      return { status: 'downloaded' }
+      sendUpdateStatus(currentUpdateState)
+      return currentUpdateState
     }
     if (isDownloadingUpdate) {
-      return { status: 'downloading', percent: 0 }
+      sendUpdateStatus(currentUpdateState)
+      return currentUpdateState
     }
-    safeCheckForUpdates()
+    clearStartupRetryTimer()
+    safeCheckForUpdates({ isInitial: false })
     return { status: 'checking' }
   })
 
   ipcMain.on('update:download', () => {
     if (!app.isPackaged || isDownloadingUpdate || isUpdateDownloaded) return
     isDownloadingUpdate = true
-    sendUpdateStatus({ status: 'downloading', percent: 0 })
+    setUpdateState({
+      status: 'downloading',
+      version: currentUpdateState.version,
+      percent: 0,
+    })
     autoUpdater.downloadUpdate().catch((err) => {
       isDownloadingUpdate = false
       console.error('[autoUpdater]', err)
-      sendUpdateStatus({
+      setUpdateState({
         status: 'error',
         message: (err && err.message) || 'Güncelleme indirilemedi',
       })
@@ -273,9 +428,8 @@ function setupIpcHandlers() {
   })
 
   ipcMain.on('update:install', () => {
-    clearUpdateTimers()
-    stopPttHook()
-    globalShortcut.unregisterAll()
+    isAppQuitting = true
+    cleanupResources({ destroyHookListeners: true })
     try {
       autoUpdater.quitAndInstall(true, true)
     } catch (err) {
@@ -459,21 +613,9 @@ function createWindow() {
     return { action: 'deny' }
   })
 
-  mainWindow.webContents.once('did-finish-load', () => {
-    if (!app.isPackaged) return
-    clearUpdateTimers()
-    safeCheckForUpdates()
-    updateCheckInterval = setInterval(() => {
-      safeCheckForUpdates()
-    }, UPDATE_CHECK_INTERVAL_MS)
-  })
-
   mainWindow.on('closed', () => {
-    clearUpdateTimers()
-    stopPttHook()
-    globalShortcut.unregisterAll()
-    registeredMuteAccelerator = null
-    pendingScreenShare = null
+    isRendererReady = false
+    cleanupResources()
     mainWindow = null
   })
 
@@ -503,16 +645,18 @@ app.whenReady().then(() => {
   })
 })
 
+app.on('before-quit', () => {
+  isAppQuitting = true
+  isRendererReady = false
+  cleanupResources({ destroyHookListeners: true })
+})
+
 app.on('will-quit', () => {
-  clearUpdateTimers()
-  stopPttHook()
-  globalShortcut.unregisterAll()
-  registeredMuteAccelerator = null
-  pendingScreenShare = null
+  isAppQuitting = true
+  isRendererReady = false
+  cleanupResources({ destroyHookListeners: true })
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit()
-  }
+  app.quit()
 })

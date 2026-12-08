@@ -3197,6 +3197,8 @@ export default function App() {
         })
       : undefined
 
+    api.notifyRendererReady?.()
+
     return () => {
       active = false
       unsubscribeUpdate?.()
@@ -3217,9 +3219,14 @@ export default function App() {
         if (result.status === 'dev') {
           manualCheckPendingRef.current = false
           setUpdateCheckFeedback('Geliştirme modunda devre dışı.')
-        } else if (result.status === 'downloaded') {
+        } else if (
+          result.status === 'available' ||
+          result.status === 'downloading' ||
+          result.status === 'downloaded'
+        ) {
           manualCheckPendingRef.current = false
           setUpdateCheckFeedback(null)
+          setUpdateStatus(result)
         }
       })
       .catch(() => {

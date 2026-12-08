@@ -36,11 +36,12 @@ export interface SelectScreenSourcePayload {
 }
 
 export type UpdateStatus =
+  | { status: 'idle' }
   | { status: 'dev' }
   | { status: 'checking' }
-  | { status: 'available'; version?: string }
-  | { status: 'downloading'; percent: number }
-  | { status: 'downloaded'; version?: string }
+  | { status: 'available'; version?: string; percent?: number }
+  | { status: 'downloading'; version?: string; percent: number }
+  | { status: 'downloaded'; version?: string; percent?: number }
   | { status: 'not-available' }
   | { status: 'error'; message: string }
 
@@ -54,6 +55,7 @@ export interface ElectronAPI {
   getScreenSources: () => Promise<ScreenSource[]>
   selectScreenSource: (payload: SelectScreenSourcePayload) => Promise<boolean>
   getAppVersion: () => Promise<string>
+  notifyRendererReady: () => void
   checkForUpdates: () => Promise<UpdateStatus>
   downloadUpdate: () => void
   installUpdate: () => void
