@@ -4,7 +4,6 @@ import {
   LiveKitRoom,
   useConnectionState,
   useIsMuted,
-  useIsSpeaking,
   useLocalParticipant,
   useMediaDeviceSelect,
   useParticipants,
@@ -16,6 +15,7 @@ import {
   LocalAudioTrack,
   RoomEvent,
   Track,
+  VideoQuality,
 } from 'livekit-client'
 import type {
   AudioCaptureOptions,
@@ -25,6 +25,7 @@ import type {
   RemoteTrackPublication,
   RoomConnectOptions,
   RoomOptions,
+  TrackPublishOptions,
 } from 'livekit-client'
 import appLogo from './assets/icon.png'
 import ChatPanel from './components/ChatPanel'
@@ -32,6 +33,7 @@ import CustomAudioRenderer from './components/CustomAudioRenderer'
 import ScreenPickerModal from './components/ScreenPickerModal'
 import type { ScreenShareSelection } from './components/ScreenPickerModal'
 import ScreenStage from './components/ScreenStage'
+import { useInstantSpeaking, useLocalMicLevel } from './hooks/useInstantSpeaking'
 import type { PttKey, PttStatus, UpdateStatus } from './types/electron'
 import { MicGainProcessor } from './utils/micGainProcessor'
 import {
@@ -41,6 +43,7 @@ import {
   playMicOn,
   playStreamStart,
   playStreamStop,
+  playStreamViewerJoin,
   playUserJoin,
   playUserLeave,
 } from './utils/sounds'
@@ -63,7 +66,9 @@ const ECHO_PROTECTED_SCREEN_AUDIO = {
 
 const STORAGE_KEYS = {
   username: 'ekip-ses:username',
+  room: 'sesli_sohbet_last_room',
   roomPassword: 'sesli_sohbet_room_password',
+  recentRooms: 'sesli_sohbet_recent_rooms',
   audioInputId: 'ekip-ses:audioInputId',
   audioOutputId: 'ekip-ses:audioOutputId',
   talkMode: 'ekip-ses:talkMode',
@@ -73,6 +78,8 @@ const STORAGE_KEYS = {
   participantVolumes: 'ekip-ses:participantVolumes',
   screenAudioVolume: 'ekip-ses:screenAudioVolume',
 } as const
+
+const MAX_RECENT_ROOMS = 5
 
 const DEFAULT_PTT_KEYS: PttKey[] = [
   'V',
@@ -97,12 +104,27 @@ const PTT_KEY_LABELS: Record<PttKey, string> = {
 }
 
 const ROOM_OPTIONS: RoomOptions = {
+  adaptiveStream: false,
+  dynacast: false,
   audioCaptureDefaults: {
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
   },
+  publishDefaults: {
+    videoCodec: 'h264',
+    backupCodec: false,
+    simulcast: false,
+    degradationPreference: 'maintain-framerate',
+    screenShareEncoding: {
+      maxBitrate: 7_500_000,
+      maxFramerate: 60,
+    },
+  },
 }
+
+const MIC_VOLUME_MIN = 0
+const MIC_VOLUME_MAX = 200
 
 const CONNECT_OPTIONS: RoomConnectOptions = {
   autoSubscribe: false,
@@ -113,11 +135,33 @@ type TalkMode = 'open' | 'ptt'
 type StreamViewerMessage =
   | { type: 'watch'; targetIdentity: string | null }
   | { type: 'sync-request' }
+  | {
+      type: 'stream-watch-start'
+      streamerIdentity: string
+      viewerIdentity: string
+      viewerName: string
+    }
+  | {
+      type: 'stream-watch-stop'
+      streamerIdentity: string
+      viewerIdentity: string
+    }
+
+interface StreamViewerToast {
+  id: string
+  text: string
+}
+
+interface RecentRoom {
+  room: string
+  password: string
+}
 
 interface SessionInfo {
   token: string
   url: string
   room: string
+  password: string
   identity: string
   initialAudio: boolean
 }
@@ -125,9 +169,10 @@ interface SessionInfo {
 interface TokenApiResponse {
   token?: string
   url?: string
+  wsUrl?: string
   room?: string
   identity?: string
-  detail?: string
+  detail?: string | Array<{ msg?: string }>
 }
 
 function readStorage(key: string): string | null {
@@ -146,20 +191,103 @@ function writeStorage(key: string, value: string): void {
   }
 }
 
-function removeStorage(key: string): void {
-  try {
-    localStorage.removeItem(key)
-  } catch {
-    // Depolama erişilemezse sessizce geç
-  }
-}
-
 function loadSavedUsername(): string {
   return readStorage(STORAGE_KEYS.username) ?? ''
 }
 
+function loadSavedRoom(): string {
+  return readStorage(STORAGE_KEYS.room) ?? DEFAULT_ROOM
+}
+
 function loadSavedPassword(): string {
   return readStorage(STORAGE_KEYS.roomPassword) ?? ''
+}
+
+function loadSavedRecentRooms(): RecentRoom[] {
+  const saved = readStorage(STORAGE_KEYS.recentRooms)
+  if (!saved) return []
+  try {
+    const parsed = JSON.parse(saved) as unknown
+    if (!Array.isArray(parsed)) return []
+    const seen = new Set<string>()
+    const valid: RecentRoom[] = []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      const candidate = item as { room?: unknown; password?: unknown }
+      if (typeof candidate.room !== 'string') continue
+      const trimmedRoom = candidate.room.trim()
+      if (!trimmedRoom) continue
+      const normalized = trimmedRoom.toLowerCase()
+      if (seen.has(normalized)) continue
+      seen.add(normalized)
+      valid.push({
+        room: trimmedRoom,
+        password: typeof candidate.password === 'string' ? candidate.password : '',
+      })
+      if (valid.length >= MAX_RECENT_ROOMS) break
+    }
+    return valid
+  } catch {
+    return []
+  }
+}
+
+function mergeRecentRooms(
+  existing: RecentRoom[],
+  roomName: string,
+  roomPassword: string,
+): RecentRoom[] {
+  const trimmed = roomName.trim()
+  if (!trimmed) return existing
+  const normalized = trimmed.toLowerCase()
+  const filtered = existing.filter(
+    (entry) => entry.room.trim().toLowerCase() !== normalized,
+  )
+  return [{ room: trimmed, password: roomPassword }, ...filtered].slice(
+    0,
+    MAX_RECENT_ROOMS,
+  )
+}
+
+function extractErrorDetail(
+  data: TokenApiResponse | null,
+  statusCode: number,
+): string {
+  if (typeof data?.detail === 'string' && data.detail.trim()) {
+    return data.detail.trim()
+  }
+  if (Array.isArray(data?.detail) && data.detail.length > 0) {
+    const first = data.detail[0]
+    if (first && typeof first.msg === 'string' && first.msg.trim()) {
+      return first.msg.trim()
+    }
+  }
+  return `Sunucu hatası (HTTP ${statusCode}).`
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fallback kopyalama yöntemini dene
+  }
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.focus()
+    textarea.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    return ok
+  } catch {
+    return false
+  }
 }
 
 function loadSavedTalkMode(): TalkMode {
@@ -184,11 +312,40 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.round(value)))
 }
 
+function getSliderFillPercent(value: number, min: number, max: number): number {
+  if (max <= min || !Number.isFinite(value)) return 0
+  const percent = ((value - min) / (max - min)) * 100
+  return Math.min(100, Math.max(0, percent))
+}
+
+function requestHighScreenQuality(
+  publication: RemoteTrackPublication,
+  track?: unknown,
+): void {
+  if (publication.source !== Track.Source.ScreenShare) return
+  if (typeof publication.setVideoQuality === 'function') {
+    publication.setVideoQuality(VideoQuality.HIGH)
+  }
+  if (
+    track &&
+    typeof track === 'object' &&
+    'setVideoQuality' in track &&
+    typeof (track as { setVideoQuality?: (q: VideoQuality) => void })
+      .setVideoQuality === 'function'
+  ) {
+    ;(track as { setVideoQuality: (q: VideoQuality) => void }).setVideoQuality(
+      VideoQuality.HIGH,
+    )
+  }
+}
+
 function loadSavedMicVolume(): number {
   const saved = readStorage(STORAGE_KEYS.micVolume)
   if (saved === null) return 100
   const parsed = Number(saved)
-  return Number.isFinite(parsed) ? clampNumber(parsed, 0, 150) : 100
+  return Number.isFinite(parsed)
+    ? clampNumber(parsed, MIC_VOLUME_MIN, MIC_VOLUME_MAX)
+    : 100
 }
 
 function loadSavedScreenAudioVolume(): number {
@@ -440,7 +597,7 @@ function EyeIcon() {
   )
 }
 
-function LockIcon() {
+function CopyIcon() {
   return (
     <svg
       className="icon"
@@ -452,8 +609,25 @@ function LockIcon() {
       strokeLinejoin="round"
       aria-hidden="true"
     >
-      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  )
+}
+
+function CheckIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <polyline points="20 6 9 17 4 12" />
     </svg>
   )
 }
@@ -508,16 +682,15 @@ function ParticipantCard({
   onMicVolumeChange,
   onToggleWatch,
 }: ParticipantCardProps) {
-  const isSpeaking = useIsSpeaking(participant)
   const isMuted = useIsMuted({
     participant,
     source: Track.Source.Microphone,
   })
+  const isSpeakingActive = useInstantSpeaking(participant, isMuted)
 
   const displayName = participant.name?.trim() || participant.identity
   const volumeKey = getParticipantVolumeKey(participant)
   const initials = getInitials(displayName)
-  const isSpeakingActive = isSpeaking && !isMuted
   const showDeafened = isLocal && isLocalDeafened
   const viewersTooltip =
     screenViewers.length > 0
@@ -525,11 +698,11 @@ function ParticipantCard({
       : 'Henüz izleyen yok'
 
   const remoteSliderStyle = {
-    '--slider-fill': `${userVolume}%`,
+    '--slider-fill': `${getSliderFillPercent(userVolume, 0, 100)}%`,
   } as CSSProperties
 
   const micSliderStyle = {
-    '--slider-fill': `${(micVolume / 150) * 100}%`,
+    '--slider-fill': `${getSliderFillPercent(micVolume, MIC_VOLUME_MIN, MIC_VOLUME_MAX)}%`,
   } as CSSProperties
 
   return (
@@ -666,8 +839,8 @@ function ParticipantCard({
             <input
               type="range"
               className="volume-slider volume-slider--mic"
-              min={0}
-              max={150}
+              min={MIC_VOLUME_MIN}
+              max={MIC_VOLUME_MAX}
               step={1}
               value={micVolume}
               style={micSliderStyle}
@@ -694,6 +867,8 @@ function ParticipantCard({
 interface AudioSettingsModalProps {
   isOpen: boolean
   onClose: () => void
+  localParticipant: Participant
+  isLocalMicMuted: boolean
   audioInputDevices: MediaDeviceInfo[]
   activeAudioInputId: string
   onSelectAudioInput: (deviceId: string) => void
@@ -720,6 +895,8 @@ interface AudioSettingsModalProps {
 function AudioSettingsModal({
   isOpen,
   onClose,
+  localParticipant,
+  isLocalMicMuted,
   audioInputDevices,
   activeAudioInputId,
   onSelectAudioInput,
@@ -742,6 +919,22 @@ function AudioSettingsModal({
   updateCheckFeedback,
   onCheckForUpdates,
 }: AudioSettingsModalProps) {
+  const liveMicLevel = useLocalMicLevel(
+    localParticipant,
+    isOpen,
+    isLocalMicMuted,
+  )
+  const micGainFillPercent = getSliderFillPercent(
+    micVolume,
+    MIC_VOLUME_MIN,
+    MIC_VOLUME_MAX,
+  )
+  const micMidpointPercent = getSliderFillPercent(
+    100,
+    MIC_VOLUME_MIN,
+    MIC_VOLUME_MAX,
+  )
+  const liveMicFillPercent = getSliderFillPercent(liveMicLevel, 0, 100)
   useEffect(() => {
     if (!isOpen) return
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -812,9 +1005,7 @@ function AudioSettingsModal({
 
           <div className="settings-field">
             <div className="settings-slider-header">
-              <label htmlFor="mic-volume-slider">
-                Mikrofon Seviyesi: %{micVolume}
-              </label>
+              <label htmlFor="mic-volume-slider">Mikrofon Seviyesi</label>
               {micVolume !== 100 && (
                 <button
                   type="button"
@@ -825,27 +1016,70 @@ function AudioSettingsModal({
                 </button>
               )}
             </div>
-            <input
-              id="mic-volume-slider"
-              type="range"
-              className="volume-slider volume-slider--mic volume-slider--settings"
-              min={0}
-              max={150}
-              step={1}
-              value={micVolume}
-              style={
-                {
-                  '--slider-fill': `${(micVolume / 150) * 100}%`,
-                } as CSSProperties
-              }
-              onChange={(event) =>
-                onMicVolumeChange(Number(event.target.value))
-              }
-            />
-            <div className="settings-range-marks" aria-hidden="true">
-              <span>%0</span>
-              <span>%100</span>
-              <span>%150</span>
+            <div className="settings-slider-row">
+              <input
+                id="mic-volume-slider"
+                type="range"
+                className="volume-slider volume-slider--mic volume-slider--settings"
+                min={MIC_VOLUME_MIN}
+                max={MIC_VOLUME_MAX}
+                step={1}
+                value={micVolume}
+                style={
+                  {
+                    '--slider-fill': `${micGainFillPercent}%`,
+                  } as CSSProperties
+                }
+                onChange={(event) =>
+                  onMicVolumeChange(Number(event.target.value))
+                }
+              />
+              <span
+                className={`settings-slider-value${micVolume > 100 ? ' settings-slider-value--boost' : micVolume === 0 ? ' settings-slider-value--muted' : ''}`}
+              >
+                %{micVolume}
+              </span>
+            </div>
+            <div className="settings-range-marks-wrap" aria-hidden="true">
+              <div className="settings-range-marks">
+                <span className="settings-range-mark settings-range-mark--start">
+                  %{MIC_VOLUME_MIN}
+                </span>
+                <span
+                  className="settings-range-mark settings-range-mark--mid"
+                  style={{ left: `${micMidpointPercent}%` }}
+                >
+                  %100
+                </span>
+                <span className="settings-range-mark settings-range-mark--end">
+                  %{MIC_VOLUME_MAX}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-field">
+            <div className="settings-slider-header">
+              <span className="settings-label">Canlı Mikrofon Seviyesi</span>
+              {isLocalMicMuted && (
+                <span className="settings-note-muted">Mikrofon kapalı</span>
+              )}
+            </div>
+            <div className="settings-slider-row">
+              <div
+                className="settings-level-track"
+                role="progressbar"
+                aria-label="Canlı mikrofon giriş seviyesi"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={liveMicLevel}
+              >
+                <div
+                  className="settings-level-fill"
+                  style={{ width: `${liveMicFillPercent}%` }}
+                />
+              </div>
+              <span className="settings-slider-value">%{liveMicLevel}</span>
             </div>
           </div>
 
@@ -1000,6 +1234,7 @@ function AudioSettingsModal({
 
 interface VoiceRoomViewProps {
   roomName: string
+  roomPassword: string
   notice: string | null
   onClearNotice: () => void
   onLeave: () => void
@@ -1028,6 +1263,7 @@ interface VoiceRoomViewProps {
 
 function VoiceRoomView({
   roomName,
+  roomPassword,
   notice,
   onClearNotice,
   onLeave,
@@ -1078,10 +1314,54 @@ function VoiceRoomView({
   const [isTogglingMic, setIsTogglingMic] = useState(false)
   const [isTogglingScreen, setIsTogglingScreen] = useState(false)
   const [isPttActive, setIsPttActive] = useState(false)
+  const [inviteCopied, setInviteCopied] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [screenShareWarning, setScreenShareWarning] = useState<string | null>(
     null,
   )
+  const [viewerToasts, setViewerToasts] = useState<StreamViewerToast[]>([])
+
+  const copyFeedbackTimerRef = useRef<number | null>(null)
+  const viewerToastTimersRef = useRef<Map<string, number>>(new Map())
+  const viewerToastSeqRef = useRef(0)
+
+  const showStreamViewerToast = useCallback((viewerName: string) => {
+    const id = `viewer-toast-${Date.now()}-${viewerToastSeqRef.current++}`
+    const text = `${viewerName} yayınına katıldı`
+
+    setViewerToasts((prev) => [...prev.slice(-2), { id, text }])
+
+    const timerId = window.setTimeout(() => {
+      viewerToastTimersRef.current.delete(id)
+      setViewerToasts((prev) => prev.filter((item) => item.id !== id))
+    }, 3000)
+    viewerToastTimersRef.current.set(id, timerId)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current)
+      }
+    }
+  }, [])
+
+  const handleCopyInvite = useCallback(async () => {
+    const inviteText = `Oda: ${roomName} | Şifre: ${roomPassword}`
+    const copied = await copyToClipboard(inviteText)
+    if (!copied) {
+      setActionError('Oda bilgileri panoya kopyalanamadı.')
+      return
+    }
+    setInviteCopied(true)
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current)
+    }
+    copyFeedbackTimerRef.current = window.setTimeout(() => {
+      copyFeedbackTimerRef.current = null
+      setInviteCopied(false)
+    }, 2000)
+  }, [roomName, roomPassword])
 
   const handleDeviceError = useCallback((deviceError: Error) => {
     setActionError(
@@ -1124,10 +1404,12 @@ function VoiceRoomView({
   const hasPlayedLocalJoinRef = useRef(false)
   const hasSentInitialSyncRef = useRef(false)
   const isLeavingRef = useRef(false)
+  const activeStreamViewersRef = useRef<Set<string>>(new Set())
 
   const isConnectedRef = useRef(isConnected)
   const isDeafenedRef = useRef(isDeafened)
   const isMicEnabledRef = useRef(isMicrophoneEnabled)
+  const isScreenShareEnabledRef = useRef(isScreenShareEnabled)
   const talkModeRef = useRef(talkMode)
   const pttKeyRef = useRef(pttKey)
   const soundEnabledRef = useRef(soundEnabled)
@@ -1142,6 +1424,12 @@ function VoiceRoomView({
   useEffect(() => {
     isMicEnabledRef.current = isMicrophoneEnabled
   }, [isMicrophoneEnabled])
+  useEffect(() => {
+    isScreenShareEnabledRef.current = isScreenShareEnabled
+    if (!isScreenShareEnabled) {
+      activeStreamViewersRef.current.clear()
+    }
+  }, [isScreenShareEnabled])
   useEffect(() => {
     talkModeRef.current = talkMode
   }, [talkMode])
@@ -1211,6 +1499,9 @@ function VoiceRoomView({
           publication.source === Track.Source.ScreenShareAudio
         ) {
           publication.setSubscribed(subscribed)
+          if (subscribed && publication.source === Track.Source.ScreenShare) {
+            requestHighScreenQuality(publication, publication.track)
+          }
         }
       }
     },
@@ -1297,6 +1588,67 @@ function VoiceRoomView({
       .catch(() => {})
   }, [room])
 
+  const sendStreamWatchStart = useCallback(
+    (streamerIdentity: string) => {
+      const viewerIdentity = room.localParticipant.identity
+      if (
+        room.state !== ConnectionState.Connected ||
+        !streamerIdentity ||
+        !viewerIdentity ||
+        streamerIdentity === viewerIdentity
+      ) {
+        return
+      }
+      const viewerName =
+        room.localParticipant.name?.trim() || viewerIdentity
+      const payload = new TextEncoder().encode(
+        JSON.stringify({
+          type: 'stream-watch-start',
+          streamerIdentity,
+          viewerIdentity,
+          viewerName,
+        }),
+      )
+      void room.localParticipant
+        .publishData(payload, {
+          reliable: true,
+          destinationIdentities: [streamerIdentity],
+          topic: STREAM_VIEWERS_TOPIC,
+        })
+        .catch(() => {})
+    },
+    [room],
+  )
+
+  const sendStreamWatchStop = useCallback(
+    (streamerIdentity: string) => {
+      const viewerIdentity = room.localParticipant.identity
+      if (
+        room.state !== ConnectionState.Connected ||
+        !streamerIdentity ||
+        !viewerIdentity ||
+        streamerIdentity === viewerIdentity
+      ) {
+        return
+      }
+      const payload = new TextEncoder().encode(
+        JSON.stringify({
+          type: 'stream-watch-stop',
+          streamerIdentity,
+          viewerIdentity,
+        }),
+      )
+      void room.localParticipant
+        .publishData(payload, {
+          reliable: true,
+          destinationIdentities: [streamerIdentity],
+          topic: STREAM_VIEWERS_TOPIC,
+        })
+        .catch(() => {})
+    },
+    [room],
+  )
+
   // Kota dostu abonelik, giriş/çıkış + ekran yayını bildirim sesleri ve anlık izleyici takibi
   useEffect(() => {
     const syncSubscriptions = () => {
@@ -1310,8 +1662,20 @@ function VoiceRoomView({
             remote.identity === watchingIdentityRef.current
           ) {
             publication.setSubscribed(true)
+            if (publication.source === Track.Source.ScreenShare) {
+              requestHighScreenQuality(publication, publication.track)
+            }
           }
         }
+      }
+    }
+
+    const handleTrackSubscribed = (
+      track: unknown,
+      publication: RemoteTrackPublication,
+    ) => {
+      if (publication.source === Track.Source.ScreenShare) {
+        requestHighScreenQuality(publication, track)
       }
     }
 
@@ -1326,6 +1690,7 @@ function VoiceRoomView({
       if (publication.source === Track.Source.ScreenShare) {
         if (participant.identity === watchingIdentityRef.current) {
           publication.setSubscribed(true)
+          requestHighScreenQuality(publication, publication.track)
         }
         if (
           !participant.isLocal &&
@@ -1391,6 +1756,7 @@ function VoiceRoomView({
     }
 
     const handleParticipantDisconnected = (participant: RemoteParticipant) => {
+      activeStreamViewersRef.current.delete(participant.identity)
       removeParticipantFromViewers(participant.identity)
       if (participant.identity === watchingIdentityRef.current) {
         watchingIdentityRef.current = null
@@ -1414,6 +1780,7 @@ function VoiceRoomView({
         return
       }
       if (publication.source === Track.Source.ScreenShare) {
+        activeStreamViewersRef.current.clear()
         playCue(playStreamStart)
       }
     }
@@ -1429,6 +1796,7 @@ function VoiceRoomView({
         micProcessorRef.current = null
       }
       if (publication.source === Track.Source.ScreenShare) {
+        activeStreamViewersRef.current.clear()
         setScreenShareWarning(null)
         removeStreamerViewers(room.localParticipant.identity)
         if (!isLeavingRef.current) {
@@ -1443,7 +1811,7 @@ function VoiceRoomView({
       _kind?: unknown,
       topic?: string,
     ) => {
-      if (topic !== STREAM_VIEWERS_TOPIC) return
+      if (topic && topic !== STREAM_VIEWERS_TOPIC) return
 
       let parsed: StreamViewerMessage | null = null
       try {
@@ -1454,6 +1822,62 @@ function VoiceRoomView({
       }
 
       if (!parsed || typeof parsed !== 'object') return
+
+      if (parsed.type === 'stream-watch-start') {
+        const localId = room.localParticipant.identity
+        const hasActiveLocalStream =
+          isScreenShareEnabledRef.current ||
+          Boolean(
+            room.localParticipant.getTrackPublication(Track.Source.ScreenShare)
+              ?.track,
+          )
+        if (!localId || !hasActiveLocalStream) return
+        if (parsed.streamerIdentity !== localId) return
+
+        const viewerIdentity =
+          (typeof parsed.viewerIdentity === 'string' &&
+            parsed.viewerIdentity.trim()) ||
+          participant?.identity ||
+          ''
+        if (
+          !viewerIdentity ||
+          viewerIdentity === localId ||
+          participant?.isLocal ||
+          participant?.identity === localId
+        ) {
+          return
+        }
+
+        if (activeStreamViewersRef.current.has(viewerIdentity)) {
+          return
+        }
+
+        activeStreamViewersRef.current.add(viewerIdentity)
+        const viewerName =
+          (typeof parsed.viewerName === 'string' && parsed.viewerName.trim()) ||
+          participant?.name?.trim() ||
+          viewerIdentity
+        showStreamViewerToast(viewerName)
+
+        if (!isLeavingRef.current && !isDeafenedRef.current) {
+          playCue(playStreamViewerJoin)
+        }
+        return
+      }
+
+      if (parsed.type === 'stream-watch-stop') {
+        const localId = room.localParticipant.identity
+        if (!localId || parsed.streamerIdentity !== localId) return
+        const viewerIdentity =
+          (typeof parsed.viewerIdentity === 'string' &&
+            parsed.viewerIdentity.trim()) ||
+          participant?.identity ||
+          ''
+        if (viewerIdentity) {
+          activeStreamViewersRef.current.delete(viewerIdentity)
+        }
+        return
+      }
 
       if (parsed.type === 'watch') {
         const senderIdentity = participant?.identity
@@ -1490,6 +1914,7 @@ function VoiceRoomView({
     room.on(RoomEvent.Connected, handleConnected)
     room.on(RoomEvent.ParticipantConnected, handleParticipantConnected)
     room.on(RoomEvent.TrackPublished, handleTrackPublished)
+    room.on(RoomEvent.TrackSubscribed, handleTrackSubscribed)
     room.on(RoomEvent.TrackUnpublished, handleTrackUnpublished)
     room.on(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected)
     room.on(RoomEvent.LocalTrackPublished, handleLocalTrackPublished)
@@ -1501,6 +1926,7 @@ function VoiceRoomView({
       room.off(RoomEvent.Connected, handleConnected)
       room.off(RoomEvent.ParticipantConnected, handleParticipantConnected)
       room.off(RoomEvent.TrackPublished, handleTrackPublished)
+      room.off(RoomEvent.TrackSubscribed, handleTrackSubscribed)
       room.off(RoomEvent.TrackUnpublished, handleTrackUnpublished)
       room.off(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected)
       room.off(RoomEvent.LocalTrackPublished, handleLocalTrackPublished)
@@ -1517,6 +1943,7 @@ function VoiceRoomView({
     removeParticipantFromViewers,
     removeStreamerViewers,
     sendViewerSyncRequest,
+    showStreamViewerToast,
   ])
 
   const remoteScreenTracks = useMemo(
@@ -1563,29 +1990,42 @@ function VoiceRoomView({
         setParticipantScreenSubscription(identity, false)
         watchingIdentityRef.current = null
         setWatchingIdentity(null)
+        sendStreamWatchStop(identity)
         broadcastWatchState(null)
         return
       }
       if (previous) {
         setParticipantScreenSubscription(previous, false)
+        sendStreamWatchStop(previous)
       }
       watchingIdentityRef.current = identity
       setWatchingIdentity(identity)
       setParticipantScreenSubscription(identity, true)
+      sendStreamWatchStart(identity)
       broadcastWatchState(identity)
     },
-    [broadcastWatchState, setParticipantScreenSubscription],
+    [
+      broadcastWatchState,
+      sendStreamWatchStart,
+      sendStreamWatchStop,
+      setParticipantScreenSubscription,
+    ],
   )
 
   const handleStopWatching = useCallback(() => {
     const previous = watchingIdentityRef.current
     if (previous) {
       setParticipantScreenSubscription(previous, false)
+      sendStreamWatchStop(previous)
     }
     watchingIdentityRef.current = null
     setWatchingIdentity(null)
     broadcastWatchState(null)
-  }, [broadcastWatchState, setParticipantScreenSubscription])
+  }, [
+    broadcastWatchState,
+    sendStreamWatchStop,
+    setParticipantScreenSubscription,
+  ])
 
   // Odaya bağlandığında kayıtlı mikrofon cihazını uygula
   useEffect(() => {
@@ -1774,14 +2214,16 @@ function VoiceRoomView({
     }
 
     const baseCapture = {
-      resolution: { width: 1920, height: 1080, frameRate: 30 },
+      resolution: { width: 1920, height: 1080, frameRate: 60 },
       contentHint: 'motion' as const,
     }
-    const publishOptions = {
-      videoCodec: 'h264' as const,
+    const publishOptions: TrackPublishOptions = {
       simulcast: false,
-      degradationPreference: 'maintain-resolution' as const,
-      screenShareEncoding: { maxBitrate: 4_000_000, maxFramerate: 30 },
+      videoCodec: 'h264',
+      backupCodec: false,
+      degradationPreference: 'maintain-framerate',
+      videoEncoding: { maxBitrate: 7_500_000, maxFramerate: 60 },
+      screenShareEncoding: { maxBitrate: 7_500_000, maxFramerate: 60 },
     }
     const isCancel = (err: unknown) =>
       err instanceof Error &&
@@ -1861,10 +2303,12 @@ function VoiceRoomView({
         resolution: { width, height, frameRate: fps },
         contentHint,
       }
-      const publishOptions = {
-        videoCodec: 'h264' as const,
+      const publishOptions: TrackPublishOptions = {
         simulcast: false,
-        degradationPreference: 'maintain-resolution' as const,
+        videoCodec: 'h264',
+        backupCodec: false,
+        degradationPreference: 'maintain-framerate',
+        videoEncoding: { maxBitrate, maxFramerate: fps },
         screenShareEncoding: { maxBitrate, maxFramerate: fps },
       }
 
@@ -2083,9 +2527,21 @@ function VoiceRoomView({
     }
   }, [clearPttReleaseTimer, handleToggleMicrophone, localParticipant, playCue])
 
-  // Odadan ayrılırken veya bileşen sökülürken PTT ve global kısayolu mutlaka kapat
+  // Odadan ayrılırken veya bileşen sökülürken aktif yayın izleme sinyalini, bildirim zamanlayıcılarını, PTT ve global kısayolu temizle
   useEffect(() => {
+    const toastTimers = viewerToastTimersRef.current
+    const activeViewers = activeStreamViewersRef.current
     return () => {
+      const activeTarget = watchingIdentityRef.current
+      if (activeTarget) {
+        watchingIdentityRef.current = null
+        sendStreamWatchStop(activeTarget)
+      }
+      for (const timerId of toastTimers.values()) {
+        window.clearTimeout(timerId)
+      }
+      toastTimers.clear()
+      activeViewers.clear()
       clearPttReleaseTimer()
       const api = window.electronAPI
       if (api) {
@@ -2096,13 +2552,17 @@ function VoiceRoomView({
         })
       }
     }
-  }, [clearPttReleaseTimer])
+  }, [clearPttReleaseTimer, sendStreamWatchStop])
 
   const handleLeaveClick = () => {
     isLeavingRef.current = true
-    if (watchingIdentityRef.current !== null) {
+    const activeTarget = watchingIdentityRef.current
+    if (activeTarget !== null) {
+      watchingIdentityRef.current = null
+      sendStreamWatchStop(activeTarget)
       broadcastWatchState(null)
     }
+    activeStreamViewersRef.current.clear()
     playCue(playUserLeave)
     clearPttReleaseTimer()
     setIsPttActive(false)
@@ -2405,6 +2865,18 @@ function VoiceRoomView({
 
           <button
             type="button"
+            className={`btn-control btn-copy-invite${inviteCopied ? ' btn-copy-invite--copied' : ''}`}
+            onClick={() => void handleCopyInvite()}
+            title="Oda adını ve şifresini panoya kopyala"
+          >
+            {inviteCopied ? <CheckIcon /> : <CopyIcon />}
+            <span>
+              {inviteCopied ? 'Kopyalandı' : 'Oda Bilgilerini Kopyala'}
+            </span>
+          </button>
+
+          <button
+            type="button"
             className={`btn-control btn-settings${isSettingsOpen ? ' btn-settings--active' : ''}`}
             onClick={() => setIsSettingsOpen((prev) => !prev)}
             aria-expanded={isSettingsOpen}
@@ -2439,6 +2911,8 @@ function VoiceRoomView({
       <AudioSettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
+        localParticipant={localParticipant}
+        isLocalMicMuted={!isMicrophoneEnabled}
         audioInputDevices={audioInputDevices}
         activeAudioInputId={activeAudioInputId}
         onSelectAudioInput={handleSelectAudioInput}
@@ -2469,18 +2943,156 @@ function VoiceRoomView({
         onClose={() => setIsScreenPickerOpen(false)}
         onConfirm={(selection) => void handleConfirmScreenShare(selection)}
       />
+
+      {viewerToasts.length > 0 && (
+        <div
+          className="stream-viewer-toast-stack"
+          aria-live="polite"
+          aria-atomic="false"
+        >
+          {viewerToasts.map((toast) => (
+            <div key={toast.id} className="stream-viewer-toast" role="status">
+              <EyeIcon />
+              <span>{toast.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+interface DownloadedCountdownProps {
+  version?: string
+  onInstall: () => void
+}
+
+function DownloadedCountdown({ version, onInstall }: DownloadedCountdownProps) {
+  const [secondsLeft, setSecondsLeft] = useState(3)
+  const triggeredRef = useRef(false)
+
+  const triggerInstall = useCallback(() => {
+    if (triggeredRef.current) return
+    triggeredRef.current = true
+    onInstall()
+  }, [onInstall])
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      setSecondsLeft((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(interval)
+          triggerInstall()
+          return 0
+        }
+        return prev - 1
+      })
+    }, 1000)
+
+    return () => {
+      window.clearInterval(interval)
+    }
+  }, [triggerInstall])
+
+  return (
+    <>
+      <p className="mandatory-update-text">
+        Güncelleme hazır, uygulama yeniden başlatılıyor...
+      </p>
+      <p className="mandatory-update-subtext">
+        {version ? `v${version} · ` : ''}
+        {secondsLeft > 0
+          ? `${secondsLeft} saniye içinde yeniden başlatılıyor`
+          : 'Yeniden başlatılıyor...'}
+      </p>
+      <button
+        type="button"
+        className="btn-mandatory-restart"
+        onClick={triggerInstall}
+      >
+        Şimdi Yeniden Başlat
+      </button>
+    </>
+  )
+}
+
+interface MandatoryUpdateOverlayProps {
+  status: UpdateStatus | null
+  onInstall: () => void
+}
+
+function MandatoryUpdateOverlay({
+  status,
+  onInstall,
+}: MandatoryUpdateOverlayProps) {
+  if (
+    !status ||
+    (status.status !== 'available' &&
+      status.status !== 'downloading' &&
+      status.status !== 'downloaded')
+  ) {
+    return null
+  }
+
+  const percent =
+    status.status === 'downloading'
+      ? Math.min(100, Math.max(0, status.percent))
+      : 0
+
+  return (
+    <div
+      className="mandatory-update-overlay"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="mandatory-update-title"
+    >
+      <div className="mandatory-update-card">
+        <img src={appLogo} alt="Sesli Sohbet" className="mandatory-update-logo" />
+        <h2 id="mandatory-update-title" className="mandatory-update-title">
+          Zorunlu Güncelleme
+        </h2>
+
+        {status.status === 'downloaded' ? (
+          <DownloadedCountdown version={status.version} onInstall={onInstall} />
+        ) : (
+          <>
+            <p className="mandatory-update-text">
+              Zorunlu güncelleme indiriliyor... %{percent}
+            </p>
+            {status.status === 'available' && status.version && (
+              <p className="mandatory-update-subtext">
+                Yeni sürüm: v{status.version}
+              </p>
+            )}
+            <div
+              className="mandatory-progress-track"
+              role="progressbar"
+              aria-valuenow={percent}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                className="mandatory-progress-fill"
+                style={{ width: `${percent}%` }}
+              />
+            </div>
+          </>
+        )}
+      </div>
     </div>
   )
 }
 
 export default function App() {
   const [username, setUsername] = useState<string>(loadSavedUsername)
+  const [room, setRoom] = useState<string>(loadSavedRoom)
   const [password, setPassword] = useState<string>(loadSavedPassword)
-  const [hasSavedPassword, setHasSavedPassword] = useState<boolean>(() =>
-    Boolean(loadSavedPassword()),
+  const [recentRooms, setRecentRooms] = useState<RecentRoom[]>(
+    loadSavedRecentRooms,
   )
-  const [room, setRoom] = useState(DEFAULT_ROOM)
-  const [isLoading, setIsLoading] = useState(false)
+  const [loadingAction, setLoadingAction] = useState<'join' | 'create' | null>(
+    null,
+  )
   const [isWakingUp, setIsWakingUp] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [session, setSession] = useState<SessionInfo | null>(null)
@@ -2509,9 +3121,6 @@ export default function App() {
   })
   const [appVersion, setAppVersion] = useState<string>('')
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
-  const [dismissedUpdateKey, setDismissedUpdateKey] = useState<string | null>(
-    null,
-  )
   const [updateCheckFeedback, setUpdateCheckFeedback] = useState<string | null>(
     null,
   )
@@ -2519,6 +3128,8 @@ export default function App() {
   const wakeTimerRef = useRef<number | null>(null)
   const manualLeaveRef = useRef(false)
   const manualCheckPendingRef = useRef(false)
+
+  const isLoading = loadingAction !== null
 
   useEffect(() => {
     const api = window.electronAPI
@@ -2559,6 +3170,9 @@ export default function App() {
     const unsubscribeUpdate = api.onUpdateStatus
       ? api.onUpdateStatus((status) => {
           if (!active || !status) return
+          if (status.status === 'error') {
+            console.error('[autoUpdater]', status.message)
+          }
           setUpdateStatus(status)
           if (
             status.status === 'available' ||
@@ -2593,7 +3207,6 @@ export default function App() {
     const api = window.electronAPI
     if (!api?.checkForUpdates) return
 
-    setDismissedUpdateKey(null)
     manualCheckPendingRef.current = true
     setUpdateCheckFeedback('Kontrol ediliyor...')
 
@@ -2613,6 +3226,10 @@ export default function App() {
         manualCheckPendingRef.current = false
         setUpdateCheckFeedback('Güncelleme kontrol edilemedi.')
       })
+  }, [])
+
+  const handleInstallUpdate = useCallback(() => {
+    window.electronAPI?.installUpdate()
   }, [])
 
   // Giriş ekranında PTT kancası ve global kısayolun kesinlikle kapalı olduğundan emin ol
@@ -2651,7 +3268,7 @@ export default function App() {
   }, [])
 
   const handleMicVolumeChange = useCallback((volume: number) => {
-    const next = clampNumber(volume, 0, 150)
+    const next = clampNumber(volume, MIC_VOLUME_MIN, MIC_VOLUME_MAX)
     setMicVolume(next)
     writeStorage(STORAGE_KEYS.micVolume, String(next))
   }, [])
@@ -2725,16 +3342,14 @@ export default function App() {
     setRoomNotice(null)
   }, [])
 
-  const handleResetSavedPassword = useCallback(() => {
-    removeStorage(STORAGE_KEYS.roomPassword)
-    setPassword('')
-    setHasSavedPassword(false)
+  const handleSelectRecentRoom = useCallback((entry: RecentRoom) => {
+    setRoom(entry.room)
+    setPassword(entry.password)
     setError(null)
   }, [])
 
-  const handleConnect = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (isLoading) return
+  const submitRoomAction = async (action: 'join' | 'create') => {
+    if (loadingAction !== null) return
 
     if (!API_URL) {
       setError(
@@ -2744,16 +3359,12 @@ export default function App() {
     }
 
     const trimmedUsername = username.trim()
-    const trimmedRoom = room.trim() || DEFAULT_ROOM
-
-    if (trimmedUsername) {
-      writeStorage(STORAGE_KEYS.username, trimmedUsername)
-    }
+    const trimmedRoom = room.trim()
 
     setError(null)
     setRoomNotice(null)
     setIsDeafened(false)
-    setIsLoading(true)
+    setLoadingAction(action)
     setIsWakingUp(false)
 
     wakeTimerRef.current = window.setTimeout(() => {
@@ -2761,15 +3372,27 @@ export default function App() {
     }, 3000)
 
     try {
-      const response = await fetch(`${API_URL}/token`, {
+      let versionHeader = appVersion
+      if (!versionHeader && window.electronAPI?.getAppVersion) {
+        versionHeader =
+          (await window.electronAPI.getAppVersion().catch(() => ''))?.trim() ||
+          ''
+        if (versionHeader) {
+          setAppVersion(versionHeader)
+        }
+      }
+
+      const endpoint = action === 'create' ? '/rooms/create' : '/rooms/join'
+      const response = await fetch(`${API_URL}${endpoint}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'X-App-Version': versionHeader || 'web',
         },
         body: JSON.stringify({
           username: trimmedUsername,
-          password,
           room: trimmedRoom,
+          password,
         }),
       })
 
@@ -2778,33 +3401,35 @@ export default function App() {
         | null
 
       if (!response.ok) {
-        if (response.status === 401) {
-          removeStorage(STORAGE_KEYS.roomPassword)
-          setPassword('')
-          setHasSavedPassword(false)
-          setError('Oda şifresi değişmiş veya hatalı, lütfen yeniden gir.')
-          return
-        }
-        const message =
-          typeof data?.detail === 'string' && data.detail.trim()
-            ? data.detail
-            : `Sunucu hatası (HTTP ${response.status}).`
-        setError(message)
+        setError(extractErrorDetail(data, response.status))
         return
       }
 
-      if (!data?.token || !data?.url) {
+      const serverUrl = data?.url || data?.wsUrl
+      if (!data?.token || !serverUrl) {
         setError('Sunucudan geçersiz oturum bilgisi alındı.')
         return
       }
 
+      const resolvedRoom = (data.room || trimmedRoom || DEFAULT_ROOM).trim()
+      setUsername(trimmedUsername)
+      setRoom(resolvedRoom)
+      writeStorage(STORAGE_KEYS.username, trimmedUsername)
+      writeStorage(STORAGE_KEYS.room, resolvedRoom)
       writeStorage(STORAGE_KEYS.roomPassword, password)
-      setHasSavedPassword(true)
+
+      setRecentRooms((prev) => {
+        const updated = mergeRecentRooms(prev, resolvedRoom, password)
+        writeStorage(STORAGE_KEYS.recentRooms, JSON.stringify(updated))
+        return updated
+      })
+
       manualLeaveRef.current = false
       setSession({
         token: data.token,
-        url: data.url,
-        room: data.room || trimmedRoom,
+        url: serverUrl,
+        room: resolvedRoom,
+        password,
         identity: data.identity || trimmedUsername,
         initialAudio: talkMode === 'open',
       })
@@ -2817,78 +3442,22 @@ export default function App() {
         window.clearTimeout(wakeTimerRef.current)
         wakeTimerRef.current = null
       }
-      setIsLoading(false)
+      setLoadingAction(null)
       setIsWakingUp(false)
     }
   }
 
-  const availableKey =
-    updateStatus?.status === 'available'
-      ? (updateStatus.version ?? 'available')
-      : null
-
-  const updateBanner =
-    updateStatus?.status === 'available' &&
-    availableKey !== dismissedUpdateKey ? (
-      <div className="update-banner update-banner--available" role="status">
-        <span>
-          {updateStatus.version
-            ? `Yeni sürüm mevcut (v${updateStatus.version})`
-            : 'Yeni sürüm mevcut'}
-        </span>
-        <button
-          type="button"
-          className="btn-update-download"
-          onClick={() => window.electronAPI?.downloadUpdate()}
-        >
-          İndir
-        </button>
-        <button
-          type="button"
-          className="btn-update-dismiss"
-          onClick={() => setDismissedUpdateKey(availableKey)}
-          aria-label="Güncelleme bildirimini kapat"
-          title="Kapat"
-        >
-          ×
-        </button>
-      </div>
-    ) : updateStatus?.status === 'downloading' ? (
-      <div
-        className="update-banner update-banner--downloading"
-        role="status"
-      >
-        <span className="update-spinner" aria-hidden="true" />
-        <span>Güncelleme indiriliyor... %{updateStatus.percent}</span>
-        <div className="update-progress-track" aria-hidden="true">
-          <div
-            className="update-progress-fill"
-            style={{
-              width: `${Math.min(100, Math.max(0, updateStatus.percent))}%`,
-            }}
-          />
-        </div>
-      </div>
-    ) : updateStatus?.status === 'downloaded' ? (
-      <div className="update-banner update-banner--downloaded" role="status">
-        <span>
-          {updateStatus.version
-            ? `Yeni sürüm (v${updateStatus.version}) hazır!`
-            : 'Yeni sürüm hazır!'}
-        </span>
-        <button
-          type="button"
-          className="btn-update-install"
-          onClick={() => window.electronAPI?.installUpdate()}
-        >
-          Yeniden Başlat ve Güncelle
-        </button>
-      </div>
-    ) : null
+  const handleJoinSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    void submitRoomAction('join')
+  }
 
   return (
     <div className="app-shell">
-      {updateBanner}
+      <MandatoryUpdateOverlay
+        status={updateStatus}
+        onInstall={handleInstallUpdate}
+      />
       <div className="app-content">
         {session ? (
           <LiveKitRoom
@@ -2911,6 +3480,7 @@ export default function App() {
             />
             <VoiceRoomView
               roomName={session.room}
+              roomPassword={session.password}
               notice={roomNotice}
               onClearNotice={handleClearNotice}
               onLeave={handleLeave}
@@ -2948,11 +3518,13 @@ export default function App() {
                 />
                 <div>
                   <h1 className="login-title">Sesli Sohbet</h1>
-                  <p className="login-subtitle">Sesli sohbet odasına bağlan</p>
+                  <p className="login-subtitle">
+                    Odaya katıl veya yeni bir oda oluştur
+                  </p>
                 </div>
               </div>
 
-              <form className="login-form" onSubmit={handleConnect}>
+              <form className="login-form" onSubmit={handleJoinSubmit}>
                 <div className="form-field">
                   <label htmlFor="username">Kullanıcı Adı</label>
                   <input
@@ -2968,41 +3540,6 @@ export default function App() {
                 </div>
 
                 <div className="form-field">
-                  {hasSavedPassword ? (
-                    <>
-                      <span className="field-label">Oda Şifresi</span>
-                      <div className="saved-password-box">
-                        <div className="saved-password-info">
-                          <LockIcon />
-                          <span>Oda şifresi kayıtlı</span>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn-change-password"
-                          onClick={handleResetSavedPassword}
-                          disabled={isLoading}
-                        >
-                          Değiştir
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <label htmlFor="password">Oda Şifresi</label>
-                      <input
-                        id="password"
-                        type="password"
-                        value={password}
-                        onChange={(event) => setPassword(event.target.value)}
-                        placeholder="Ortak oda şifresi"
-                        autoComplete="current-password"
-                        disabled={isLoading}
-                      />
-                    </>
-                  )}
-                </div>
-
-                <div className="form-field">
                   <label htmlFor="room">Oda Adı</label>
                   <input
                     id="room"
@@ -3012,6 +3549,42 @@ export default function App() {
                     placeholder={DEFAULT_ROOM}
                     disabled={isLoading}
                   />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="password">Şifre</label>
+                  <input
+                    id="password"
+                    type="password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    placeholder="Oda şifresi"
+                    autoComplete="current-password"
+                    disabled={isLoading}
+                  />
+                </div>
+
+                <div className="login-actions">
+                  <button
+                    type="submit"
+                    className="btn-connect"
+                    disabled={isLoading}
+                  >
+                    {loadingAction === 'join'
+                      ? 'Odaya Katılınıyor...'
+                      : 'Odaya Katıl'}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn-create-room"
+                    disabled={isLoading}
+                    onClick={() => void submitRoomAction('create')}
+                  >
+                    {loadingAction === 'create'
+                      ? 'Oda Oluşturuluyor...'
+                      : 'Oda Oluştur'}
+                  </button>
                 </div>
 
                 {isWakingUp && (
@@ -3026,15 +3599,31 @@ export default function App() {
                     {error}
                   </div>
                 )}
-
-                <button
-                  type="submit"
-                  className="btn-connect"
-                  disabled={isLoading}
-                >
-                  {isLoading ? 'Bağlanıyor...' : 'Bağlan'}
-                </button>
               </form>
+
+              {recentRooms.length > 0 && (
+                <div className="recent-rooms">
+                  <span className="recent-rooms-label">Son Odalar</span>
+                  <div className="recent-rooms-list">
+                    {recentRooms.map((entry) => {
+                      const isSelected =
+                        room.trim().toLowerCase() === entry.room.toLowerCase()
+                      return (
+                        <button
+                          key={entry.room.toLowerCase()}
+                          type="button"
+                          className={`recent-room-chip${isSelected ? ' recent-room-chip--active' : ''}`}
+                          onClick={() => handleSelectRecentRoom(entry)}
+                          disabled={isLoading}
+                          title={`"${entry.room}" odasının bilgilerini doldur`}
+                        >
+                          {entry.room}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {appVersion && (

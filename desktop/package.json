@@ -1,7 +1,7 @@
 {
   "name": "desktop",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.6",
   "description": "Arkadaş grubu için sade sesli sohbet uygulaması",
   "author": "BurakDemirkrn",
   "type": "module",
@@ -61,10 +61,12 @@
       "artifactName": "SesliSohbet-Setup-${version}.${ext}"
     },
     "nsis": {
-      "oneClick": true,
+      "oneClick": false,
       "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false,
       "shortcutName": "Sesli Sohbet"
     },
     "publish": [

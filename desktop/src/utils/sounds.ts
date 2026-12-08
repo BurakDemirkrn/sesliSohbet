@@ -22,17 +22,18 @@ function scheduleTone(
   startFreq: number,
   endFreq: number,
   peakGain = BEEP_GAIN,
+  waveType: OscillatorType = 'sine',
 ): void {
   const osc = ctx.createOscillator()
   const gain = ctx.createGain()
 
-  osc.type = 'sine'
+  osc.type = waveType
   osc.frequency.setValueAtTime(startFreq, startTime)
   if (endFreq !== startFreq) {
     osc.frequency.exponentialRampToValueAtTime(endFreq, startTime + durationSec)
   }
 
-  const attack = Math.min(0.006, durationSec * 0.25)
+  const attack = Math.min(0.008, durationSec * 0.25)
   gain.gain.setValueAtTime(0.0001, startTime)
   gain.gain.linearRampToValueAtTime(peakGain, startTime + attack)
   gain.gain.exponentialRampToValueAtTime(0.0001, startTime + durationSec)
@@ -95,7 +96,9 @@ export function playChatPing(): void {
     const ctx = getAudioContext()
     if (!ctx) return
     const now = ctx.currentTime
-    scheduleTone(ctx, now, 0.045, 880, 1046, 0.045)
+    // Yumuşak iki notalı tatlı sohbet tınısı: C6 -> E6 (~155 ms, yumuşak fade-out)
+    scheduleTone(ctx, now, 0.075, 1046.5, 1046.5, 0.042, 'triangle')
+    scheduleTone(ctx, now + 0.065, 0.09, 1318.5, 1318.5, 0.048, 'sine')
   } catch {
     // Ses çalınamazsa sessizce geç
   }
@@ -145,6 +148,20 @@ export function playStreamStop(): void {
     const now = ctx.currentTime
     scheduleTone(ctx, now, 0.075, 659, 645, 0.07)
     scheduleTone(ctx, now + 0.075, 0.085, 440, 425, 0.07)
+  } catch {
+    // Ses çalınamazsa sessizce geç
+  }
+}
+
+export function playStreamViewerJoin(): void {
+  try {
+    const ctx = getAudioContext()
+    if (!ctx) return
+    const now = ctx.currentTime
+    // Sohbet sesinden belirgin şekilde ayrılan, yumuşak yükselen G5 -> B5 -> D6 arpeji (~220 ms)
+    scheduleTone(ctx, now, 0.075, 783.99, 783.99, 0.046, 'triangle')
+    scheduleTone(ctx, now + 0.065, 0.075, 987.77, 987.77, 0.05, 'sine')
+    scheduleTone(ctx, now + 0.13, 0.095, 1174.66, 1174.66, 0.052, 'sine')
   } catch {
     // Ses çalınamazsa sessizce geç
   }

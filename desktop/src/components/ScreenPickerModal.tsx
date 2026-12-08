@@ -13,7 +13,7 @@ export interface ScreenShareSelection {
   withAudio: boolean
 }
 
-type QualityPresetId = '1080p30' | '1080p15' | '720p30'
+type QualityPresetId = '1080p60' | '1080p30' | '720p30'
 
 interface QualityPreset {
   id: QualityPresetId
@@ -28,24 +28,24 @@ interface QualityPreset {
 
 const QUALITY_PRESETS: QualityPreset[] = [
   {
+    id: '1080p60',
+    title: '1080p 60 FPS (Akıcı / Oyun)',
+    detail: '1920×1080 · 60 FPS · maks. 7.5 Mbps',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    maxBitrate: 7_500_000,
+    contentHint: 'motion',
+  },
+  {
     id: '1080p30',
-    title: '1080p 30 FPS (Net / Oyun)',
+    title: '1080p 30 FPS (Dengeli)',
     detail: '1920×1080 · 30 FPS · maks. 4 Mbps',
     width: 1920,
     height: 1080,
     fps: 30,
     maxBitrate: 4_000_000,
     contentHint: 'motion',
-  },
-  {
-    id: '1080p15',
-    title: '1080p 15 FPS (Keskin Metin / Masaüstü)',
-    detail: '1920×1080 · 15 FPS · maks. 2.5 Mbps',
-    width: 1920,
-    height: 1080,
-    fps: 15,
-    maxBitrate: 2_500_000,
-    contentHint: 'detail',
   },
   {
     id: '720p30',
@@ -109,7 +109,7 @@ export default function ScreenPickerModal({
 }: ScreenPickerModalProps) {
   const [sources, setSources] = useState<ScreenSource[]>([])
   const [selectedSourceId, setSelectedSourceId] = useState<string>('')
-  const [qualityId, setQualityId] = useState<QualityPresetId>('1080p30')
+  const [qualityId, setQualityId] = useState<QualityPresetId>('1080p60')
   const [withAudio, setWithAudio] = useState(true)
   const [isLoading, setIsLoading] = useState(false)
   const [hasLoaded, setHasLoaded] = useState(false)

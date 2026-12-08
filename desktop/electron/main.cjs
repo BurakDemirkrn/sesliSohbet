@@ -13,7 +13,7 @@ const path = require('path')
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
-autoUpdater.autoDownload = false
+autoUpdater.autoDownload = true
 autoUpdater.autoInstallOnAppQuit = true
 
 const ALLOWED_PERMISSIONS = new Set([
@@ -51,12 +51,9 @@ let pendingScreenShare = null
 let isCheckingUpdate = false
 let isDownloadingUpdate = false
 let isUpdateDownloaded = false
-let lastUpdateCheckAt = 0
-let updateCheckTimer = null
 let updateCheckInterval = null
 
-const UPDATE_CHECK_COOLDOWN_MS = 60 * 1000
-const UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 1000
+const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1000
 
 function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -69,33 +66,27 @@ function sendUpdateStatus(payload) {
 }
 
 function clearUpdateTimers() {
-  if (updateCheckTimer !== null) {
-    clearTimeout(updateCheckTimer)
-    updateCheckTimer = null
-  }
   if (updateCheckInterval !== null) {
     clearInterval(updateCheckInterval)
     updateCheckInterval = null
   }
 }
 
-function safeCheckForUpdates(force = false) {
+function safeCheckForUpdates() {
   if (!app.isPackaged) return false
   if (isCheckingUpdate || isDownloadingUpdate || isUpdateDownloaded) {
     return false
   }
 
-  const now = Date.now()
-  if (!force && now - lastUpdateCheckAt < UPDATE_CHECK_COOLDOWN_MS) {
-    return false
-  }
-
   isCheckingUpdate = true
-  lastUpdateCheckAt = now
 
   autoUpdater.checkForUpdates().catch((err) => {
     isCheckingUpdate = false
     console.error('[autoUpdater]', err)
+    sendUpdateStatus({
+      status: 'error',
+      message: (err && err.message) || 'Güncelleme hatası',
+    })
   })
   return true
 }
@@ -107,6 +98,7 @@ function setupAutoUpdater() {
 
   autoUpdater.on('update-available', (info) => {
     isCheckingUpdate = false
+    isDownloadingUpdate = true
     sendUpdateStatus({
       status: 'available',
       version: info && info.version ? info.version : undefined,
@@ -262,7 +254,7 @@ function setupIpcHandlers() {
     if (isDownloadingUpdate) {
       return { status: 'downloading', percent: 0 }
     }
-    safeCheckForUpdates(true)
+    safeCheckForUpdates()
     return { status: 'checking' }
   })
 
@@ -281,8 +273,11 @@ function setupIpcHandlers() {
   })
 
   ipcMain.on('update:install', () => {
+    clearUpdateTimers()
+    stopPttHook()
+    globalShortcut.unregisterAll()
     try {
-      autoUpdater.quitAndInstall(false, true)
+      autoUpdater.quitAndInstall(true, true)
     } catch (err) {
       console.error('[autoUpdater]', err)
     }
@@ -467,17 +462,10 @@ function createWindow() {
   mainWindow.webContents.once('did-finish-load', () => {
     if (!app.isPackaged) return
     clearUpdateTimers()
-    updateCheckTimer = setTimeout(() => {
-      updateCheckTimer = null
-      safeCheckForUpdates(true)
-    }, 3000)
+    safeCheckForUpdates()
     updateCheckInterval = setInterval(() => {
-      safeCheckForUpdates(false)
+      safeCheckForUpdates()
     }, UPDATE_CHECK_INTERVAL_MS)
-  })
-
-  mainWindow.on('focus', () => {
-    safeCheckForUpdates(false)
   })
 
   mainWindow.on('closed', () => {

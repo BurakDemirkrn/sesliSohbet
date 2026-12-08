@@ -5,7 +5,7 @@ import type {
 } from 'livekit-client'
 
 const MIN_GAIN = 0.0
-const MAX_GAIN = 1.5
+const MAX_GAIN = 2.0
 const GAIN_TIME_CONSTANT_SEC = 0.015
 
 function clampGain(value: number): number {
